@@ -1,5 +1,5 @@
 /** Typed access to the Python engine exposed by pywebview (`window.pywebview.api`). */
-import type { ClipDto, Format, GpuStatus, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
+import type { ClipDto, ExportOptions, ExportPreset, Format, GpuStatus, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
 
 /** A project in the history: the first imported file's name, when it was last edited (seconds since 1970),
  * whether it has edits that are not in its saved file, and that file's name if it was saved. */
@@ -20,6 +20,13 @@ export interface Prefs {
   libraryHidden: boolean;
   /** Height in px of the main waveform; null fills the space the window leaves. */
   trackHeight: number | null;
+  /** The export dialog's last choices. */
+  exportPreset: string;
+  exportFormat: Format;
+  exportSpeed: number;
+  exportLoudness: number | null;
+  exportMono: boolean;
+  exportBitrate: string | null;
 }
 
 export interface Api {
@@ -33,9 +40,14 @@ export interface Api {
   get_jobs(jobIds: string[]): Promise<JobState[]>;
   cancel_job(jobId: string): Promise<void>;
   /** Resolves to a job id, or null if the user dismissed the save dialog. */
-  export_audio(clips: ClipDto[], format: Format, speed: number): Promise<string | null>;
+  export_presets(): Promise<ExportPreset[]>;
+  export_audio(clips: ClipDto[], format: Format, speed: number, options?: ExportOptions): Promise<string | null>;
   /** Exports one whole file without putting it on the timeline; like export_audio. */
-  export_source(sourceId: string, format: Format, speed: number): Promise<string | null>;
+  export_source(sourceId: string, format: Format, speed: number, options?: ExportOptions): Promise<string | null>;
+  /** Exports each file as its own file in a folder the person picks (null if the dialog was cancelled). The job result is {folder, done, failed}. */
+  export_library(sourceIds: string[], format: Format, speed: number, options?: ExportOptions): Promise<string | null>;
+  /** Measures how loud the timeline is when exported; the job result is a LoudnessReading. */
+  measure_loudness(clips: ClipDto[], speed: number, options?: Partial<ExportOptions>): Promise<string>;
   /** The isolation methods on offer, with what each does and how fast it is. */
   isolation_methods(): Promise<IsolationMethod[]>;
   isolate(sourceId: string, method: string): Promise<string>;

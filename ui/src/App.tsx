@@ -6,6 +6,8 @@ import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } f
 import { Icon } from "./icons.tsx";
 import { TasksBar } from "./TasksBar.tsx";
 import { taskBlocker, useTasks } from "./tasks.ts";
+import { ExportDialog, type ExportScope } from "./ExportDialog.tsx";
+import { DEFAULT_EXPORT, LOSSY, exportOptions, prefsFromSettings, settingsFromPrefs } from "./exportSettings.ts";
 import { Library } from "./Library.tsx";
 import { useAudition } from "./audition.ts";
 import { usePlayer } from "./player.ts";
@@ -36,6 +38,9 @@ import type {
   DropDetail,
   MissingFile,
   OpenResult,
+  ExportPreset,
+  ExportSettings,
+  LoudnessReading,
   PreviewMode,
   Source,
 } from "./types.ts";
@@ -79,22 +84,23 @@ export function App() {
   // The timeline as last saved or opened; anything else on it is unsaved work.
   const [savedClips, setSavedClips] = useState<Clip[]>([]);
   const [loadToken, setLoadToken] = useState<{ n: number; saved: boolean }>({ n: 0, saved: true });
-  const [prefs, setPrefs] = useState<Prefs>({ autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null });
+  const [prefs, setPrefs] = useState<Prefs>({
+    autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null,
+    exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null,
+  });
   // sizes while a divider is being dragged (saved when it is let go)
   const [liveWidth, setLiveWidth] = useState<number | null>(null);
   const [liveTrack, setLiveTrack] = useState<number | null>(null);
   const [missing, setMissing] = useState<MissingFile[] | null>(null);
-  const [format, setFormatState] = useState<Format>("wav");
+  const [exportSettings, setExportSettings] = useState<ExportSettings>(DEFAULT_EXPORT);
   const formatChosen = useRef(false); // once the user picks one, imports stop choosing for them
-  const setFormat = (next: Format) => {
-    formatChosen.current = true;
-    setFormatState(next);
-  };
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportPresets, setExportPresets] = useState<ExportPreset[]>([]);
+  const [reading, setReading] = useState<{ clips: Clip[]; value: LoudnessReading } | null>(null);
   const [pxPerSec, setPxPerSec] = useState(40);
   const [fitToken, setFitToken] = useState(0);
   const [compareMode, setCompareMode] = useState<PreviewMode>("processed");
   const [speed, setSpeed] = useState(1); // playback
-  const [exportSpeed, setExportSpeed] = useState(1);
 
   const clips = clipsOf(state);
   // The tools act on a highlighted range if there is one, else on the chosen clips.
@@ -246,7 +252,12 @@ export function App() {
       if (!alive) return;
       setApi(a);
       a.recovery_info().then((r) => alive && setRecovery(r)).catch(() => {});
-      a.get_prefs().then((p) => alive && setPrefs(p)).catch(() => {});
+      a.get_prefs().then((p) => {
+        if (!alive) return;
+        setPrefs(p);
+        setExportSettings(settingsFromPrefs(p));
+      }).catch(() => {});
+      a.export_presets().then((list) => alive && setExportPresets(list)).catch(() => {});
       a.hardware().then((h) => alive && setHardware(h)).catch(() => {});
       a.isolation_methods().then((m) => alive && setMethods(m)).catch(() => {});
     });
@@ -299,7 +310,10 @@ export function App() {
       // Export in the format the audio came in (a compressed MP3 exported as WAV
       // is several times bigger), unless the user has picked one.
       const natural = formatOfName(result.sources[0]!.name);
-      if (wasEmpty && natural && !formatChosen.current) setFormatState(natural as Format);
+      if (wasEmpty && natural && !formatChosen.current) {
+        // nothing remembered or chosen yet: export in the format the audio came in
+        setExportSettings((s) => (s.preset === "custom" && s.format === "wav" ? { ...s, format: natural as Format } : s));
+      }
       if (wasEmpty) {
         for (const source of result.sources) dispatch({ type: "insert", sourceId: source.id });
         setFitToken((t) => t + 1);
@@ -335,8 +349,8 @@ export function App() {
     if (wasEmpty) setFitToken((t) => t + 1);
   };
 
-  const exportAudio = () => runExport((api) => api.export_audio(toDto(clips), format, exportSpeed));
-  const exportSource = (sourceId: string) => runExport((api) => api.export_source(sourceId, format, exportSpeed));
+  const exportSource = (sourceId: string) =>
+    runExport((api) => api.export_source(sourceId, exportSettings.format, exportSettings.speed, exportOptions(exportSettings)));
 
   const runExport = (start: (api: Api) => Promise<string | null>) =>
     attempt(async () => {
@@ -660,6 +674,43 @@ export function App() {
   };
   const toggleLibrary = () => updatePrefs({ libraryHidden: !prefs.libraryHidden });
 
+  /** Starts the export the dialog describes, and remembers the choices for next time. */
+  const startExport = (scope: ExportScope) => {
+    const s = exportSettings;
+    updatePrefs(prefsFromSettings(s));
+    setExportOpen(false);
+    const options = exportOptions(s);
+    if (scope === "timeline") return runExport((api) => api.export_audio(toDto(clips), s.format, s.speed, options));
+    return attempt(async () => {
+      if (!api) return;
+      const ids = state.sourceOrder;
+      const id = await api.export_library(ids, s.format, s.speed, options);
+      if (id === null) return; // folder dialog dismissed
+      trackJob(id, "export", { label: `Exporting ${ids.length} ${ids.length === 1 ? "file" : "files"}`, sourceIds: ids, clipIds: [] }, (done) => {
+        if (done.status === "done") {
+          const result = done.result as { folder: string; done: number; failed: { name: string; error: string }[] };
+          if (result.failed.length === 0) notify("info", `Exported ${result.done} ${result.done === 1 ? "file" : "files"} to ${result.folder}`);
+          else notify("error", `Exported ${result.done}; ${result.failed.length} failed: ${result.failed.map((f) => `${f.name} (${f.error})`).join("; ")}`);
+        } else if (done.status === "error") {
+          notify("error", done.error ?? "Export failed.");
+        } else {
+          notify("info", "Export cancelled.");
+        }
+      });
+    });
+  };
+
+  const measureLoudness = () =>
+    attempt(async () => {
+      if (!api || clips.length === 0) return;
+      const snapshot = clips;
+      const id = await api.measure_loudness(toDto(snapshot), exportSettings.speed, { mono: exportSettings.mono });
+      trackJob(id, "measure", { label: "Measuring loudness", sourceIds: [...new Set(snapshot.map((c) => c.source))], clipIds: [] }, (done) => {
+        if (done.status === "done") setReading({ clips: snapshot, value: done.result as LoudnessReading });
+        else if (done.status === "error") notify("error", done.error ?? "Could not measure the loudness.");
+      });
+    });
+
   const locateMissing = (id: string) =>
     attempt(async () => {
       if (api) showOpened(await api.relink(id));
@@ -781,15 +832,16 @@ export function App() {
   }, []);
 
   const used = clips.map((c) => state.sources[c.source]).filter((s) => s !== undefined);
-  const exportSize =
+  const exportEstimate =
     used.length === 0
       ? ""
       : `≈ ${formatBytes(
           estimateBytes(
-            format,
-            timelineDuration(clips) / exportSpeed,
+            exportSettings.format,
+            timelineDuration(clips) / exportSettings.speed,
             Math.max(...used.map((s) => s.sampleRate)),
-            used.every((s) => s.channels === 1) ? 1 : 2,
+            exportSettings.mono || used.every((s) => s.channels === 1) ? 1 : 2,
+            LOSSY.includes(exportSettings.format) ? exportSettings.bitrate : null,
           ),
         )}`;
   const sharedGain =
@@ -837,13 +889,9 @@ export function App() {
         onMix={(percent) => dispatch({ type: "wet", wet: percent / 100 })}
         locked={hasTasks}
         hasClips={clips.length > 0}
-        format={format}
-        onFormat={setFormat}
-        exportSize={exportSize}
+        hasLibrary={state.sourceOrder.length > 0}
         speed={speed}
         onSpeed={setSpeed}
-        exportSpeed={exportSpeed}
-        onExportSpeed={setExportSpeed}
         onSplit={actions.split}
         onDelete={actions.remove}
         onIsolate={askIsolateSelection}
@@ -859,7 +907,7 @@ export function App() {
         onGain={(db) => dispatch({ type: "gain", db })}
         onZoom={zoom}
         onFit={() => setFitToken((t) => t + 1)}
-        onExport={exportAudio}
+        onExport={() => setExportOpen(true)}
         onSave={saveProject}
         onOpen={openProject}
         history={history}
@@ -1046,6 +1094,24 @@ export function App() {
         <div className="drop-overlay" aria-hidden="true">
           Drop audio files to import them
         </div>
+      )}
+      {exportOpen && (
+        <ExportDialog
+          settings={exportSettings}
+          presets={exportPresets}
+          onChange={(next) => {
+            formatChosen.current = true;
+            setExportSettings(next);
+          }}
+          hasClips={clips.length > 0}
+          libraryCount={state.sourceOrder.length}
+          estimate={exportEstimate}
+          reading={reading && reading.clips === clips ? reading.value : null}
+          measuring={tasks.some((t) => t.kind === "measure")}
+          onMeasure={measureLoudness}
+          onExport={startExport}
+          onClose={() => setExportOpen(false)}
+        />
       )}
       {recovery && <RecoveryDialog entry={recovery} onRestore={restoreRecovery} onDismiss={() => setRecovery(null)} />}
       {missing && (

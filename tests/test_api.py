@@ -802,7 +802,13 @@ def test_the_old_single_recovery_file_becomes_a_history_entry(api, imported):
 
 def test_preferences_have_defaults_and_refuse_bad_values(api):
     assert api.get_prefs() == {"autosave": True, "historyLimit": 20, "libraryWidth": 320,
-                               "libraryHidden": False, "trackHeight": None}
+                               "libraryHidden": False, "trackHeight": None, "exportFormat": "wav",
+                               "exportSpeed": 1.0, "exportLoudness": None, "exportMono": False,
+                               "exportBitrate": None, "exportPreset": "custom"}
+    assert api.set_prefs({"exportFormat": "mp3", "exportLoudness": -16, "exportBitrate": "64k"})["exportFormat"] == "mp3"
+    for bad in ({"exportFormat": "aiff"}, {"exportLoudness": 5}, {"exportBitrate": "1k"}, {"exportSpeed": 9}, {"exportPreset": "x"}):
+        with pytest.raises(ValueError):
+            api.set_prefs(bad)
     assert api.set_prefs({"libraryWidth": 400, "trackHeight": 250})["libraryWidth"] == 400
     assert api.set_prefs({"trackHeight": None})["trackHeight"] is None
     for bad in ({"libraryWidth": 10}, {"autosave": "yes"}, {"nope": 1}, {"historyLimit": True}, "x"):
@@ -840,3 +846,57 @@ def test_files_can_be_grouped_and_ungrouped_without_leaving_the_library(api, imp
     api.set_group(other["id"], imported["id"])
     api.remove_source(imported["id"])  # the group's parent goes: its members stand alone
     assert api._info(api._source(other["id"]))["madeFrom"] is None
+
+
+class SaveTo(Dialogs):
+    """Answers the save dialog with a path (the export tests need nothing else)."""
+
+
+def test_export_applies_the_options_and_reports_presets(api, imported, tmp_path):
+    names = [p["id"] for p in api.export_presets()]
+    assert names == ["podcast", "voice", "streaming", "archive"]
+    assert all(set(p) >= {"name", "description", "format", "loudness", "mono", "bitrate"} for p in api.export_presets())
+    out = str(tmp_path / "level.wav")
+    api._attach(Dialogs(out))
+    job = api.export_audio([full_clip(imported)], "wav", 1.0, {"loudness": -23, "mono": True})
+    assert wait(api, job)["status"] == "done"
+    data, _ = soundfile.read(out)
+    assert data.ndim == 1  # mono
+    for bad in ({"loudness": 5}, {"bitrate": "x"}, {"nope": 1}):
+        with pytest.raises(ValueError):
+            api.export_audio([full_clip(imported)], "wav", 1.0, bad)  # refused before any dialog
+
+
+def test_the_loudness_can_be_measured_as_a_job(api, imported):
+    state = wait(api, api.measure_loudness([full_clip(imported)]))
+    assert state["status"] == "done"
+    assert set(state["result"]) == {"integrated", "truePeak", "range"}
+    assert all(isinstance(v, float) or v is None for v in state["result"].values())
+
+
+def test_every_library_file_can_be_exported_into_a_folder(api, imported, make_source, tmp_path):
+    other = api._import_paths([make_source(ramp(1.0), name="other.wav").path])["sources"][0]
+    api._names[other["id"]] = "talk.mp3"  # the same name as talk.wav once the extension is gone
+    folder = tmp_path / "out"
+    folder.mkdir()
+    (folder / "talk.wav").write_bytes(b"already here")
+    api._attach(Dialogs(str(folder)))
+    job = api.export_library([imported["id"], other["id"], imported["id"]], "wav")  # a repeat is ignored
+    state = wait(api, job)
+    assert state["status"] == "done" and state["result"]["done"] == 2 and state["result"]["failed"] == []
+    assert sorted(p.name for p in folder.iterdir()) == ["talk (2).wav", "talk (3).wav", "talk.wav"]
+    assert (folder / "talk.wav").read_bytes() == b"already here"  # never overwritten
+    api._attach(Dialogs(None))
+    assert api.export_library([imported["id"]], "wav") is None  # the dialog was cancelled
+    for bad in ([], "x", ["s999"], ["s1"] * 0):
+        with pytest.raises(ValueError):
+            api.export_library(bad, "wav")
+
+
+def test_library_names_become_valid_file_names(api, imported):
+    api._names[imported["id"]] = 'Calling me home [0:00.0–0:30.9] (vocals)'
+    assert api._file_stem(imported["id"]) == 'Calling me home [0_00.0–0_30.9] (vocals)'  # no colons in a file name
+    api._names[imported["id"]] = 'a<b>c:d/e.mp3'
+    assert api._file_stem(imported["id"]) == "a_b_c_d_e"
+    api._names[imported["id"]] = "talk.wav (voice)"
+    assert api._file_stem(imported["id"]) == "talk (voice)"

@@ -11,7 +11,10 @@ command-line length limit), and progress and cancellation are per block.
 
 from __future__ import annotations
 
+import json
+import math
 import os
+import re
 import subprocess
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -39,6 +42,40 @@ FORMATS: dict[str, tuple[str, list[str]]] = {
 }
 
 
+TRUE_PEAK = -1.5  # dBTP ceiling the loudness step aims to stay under
+# The loudness range the result may have. High on purpose: with this much room the
+# loudness step only changes the level (a gain), it does not squeeze the dynamics.
+_LRA = 50
+LOUDNESS_RANGE = (-30.0, -5.0)  # target loudness (LUFS) limits
+BITRATES = ("64k", "96k", "128k", "192k", "256k", "320k")
+_LOSSY = {"mp3": "libmp3lame", "m4a": "aac", "ogg": "libvorbis"}
+
+
+def check_options(raw: object) -> tuple[float | None, bool, str | None]:
+    """Checks the export options the UI sends: ``{"loudness": LUFS or None, "mono":
+    bool, "bitrate": "128k" or None}``. Returns (loudness, mono, bitrate)."""
+    if raw is None:
+        return None, False, None
+    if not isinstance(raw, dict) or not set(raw) <= {"loudness", "mono", "bitrate"}:
+        raise ValueError("The export options are malformed.")
+    loudness, mono, bitrate = raw.get("loudness"), raw.get("mono", False), raw.get("bitrate")
+    if loudness is not None and (isinstance(loudness, bool) or not isinstance(loudness, (int, float))
+                                 or not LOUDNESS_RANGE[0] <= loudness <= LOUDNESS_RANGE[1]):
+        raise ValueError(f"The loudness must be between {LOUDNESS_RANGE[0]:g} and {LOUDNESS_RANGE[1]:g} LUFS.")
+    if not isinstance(mono, bool):
+        raise ValueError("Mono must be on or off.")
+    if bitrate is not None and bitrate not in BITRATES:
+        raise ValueError(f"The bitrate must be one of {', '.join(BITRATES)}.")
+    return (None if loudness is None else float(loudness)), mono, bitrate
+
+
+def codec_args(fmt: str, bitrate: str | None = None) -> list[str]:
+    """The encoder arguments for a format; a lossy one at a fixed bitrate if asked."""
+    if bitrate and fmt in _LOSSY:
+        return ["-c:a", _LOSSY[fmt], "-b:a", bitrate]
+    return list(FORMATS[fmt][1])
+
+
 def check_speed(speed: object) -> float:
     """``speed`` as a float, or ``ValueError`` if it is not a usable export speed."""
     if (isinstance(speed, bool) or not isinstance(speed, (int, float))
@@ -47,10 +84,10 @@ def check_speed(speed: object) -> float:
     return float(speed)
 
 
-def tempo_args(speed: float) -> list[str]:
-    """ffmpeg arguments that make the audio ``speed`` times faster at the same
-    pitch (none for normal speed). One ``atempo`` step handles 0.5 to 2, so a
-    faster speed is a chain of steps."""
+def _tempo_steps(speed: float) -> list[str]:
+    """``atempo`` filters that make the audio ``speed`` times faster at the same
+    pitch (none for normal speed). One step handles 0.5 to 2, so a faster speed
+    is a chain of steps."""
     if speed == 1.0:
         return []
     steps, left = [], speed
@@ -58,7 +95,27 @@ def tempo_args(speed: float) -> list[str]:
         steps.append(2.0)
         left /= 2.0
     steps.append(left)
-    return ["-af", ",".join(f"atempo={step:.6f}" for step in steps)]
+    return [f"atempo={step:.6f}" for step in steps]
+
+
+def tempo_args(speed: float) -> list[str]:
+    """ffmpeg arguments that make the audio ``speed`` times faster (none for normal speed)."""
+    steps = _tempo_steps(speed)
+    return ["-af", ",".join(steps)] if steps else []
+
+
+def _filter_args(speed: float, channels: int, mono: bool, rate: int,
+                 loudnorm: str | None = None) -> list[str]:
+    """The audio filters between the timeline and the encoder: a mono mix-down (the
+    plain average of both channels), the speed, then the loudness step. ``loudnorm``
+    works at 192 kHz inside, so the rate is put back after it."""
+    chain = []
+    if mono and channels == 2:
+        chain.append("pan=mono|c0=0.5*c0+0.5*c1")
+    chain += _tempo_steps(speed)
+    if loudnorm:
+        chain += [loudnorm, f"aresample={rate}"]
+    return ["-af", ",".join(chain)] if chain else []
 
 
 def stream_layout(clips: list[Clip], sources: Mapping[str, Source]) -> tuple[int, int]:
@@ -80,29 +137,13 @@ def to_pcm16(block: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(block * 32768.0), -32768, 32767).astype("<i2")
 
 
-def render(clips: list[Clip], sources: Mapping[str, Source], out_path: str,
-           fmt: str, job: Job | None = None, speed: float = 1.0) -> str:
-    """Writes the clips, in order, to ``out_path`` and returns that path. The
-    result plays ``speed`` times faster (same pitch) and is that much shorter."""
-    if fmt not in FORMATS:
-        raise ValueError(f"Unsupported format {fmt!r}.")
-    speed = check_speed(speed)
-    rate, channels = stream_layout(clips, sources)
+def _pump(command: list[str], clips: list[Clip], sources: Mapping[str, Source], rate: int,
+          channels: int, job: Job | None, stage: str, low: float, high: float) -> str:
+    """Feeds the timeline's blocks to an ffmpeg process and returns what it printed.
+    Progress goes from ``low`` to ``high`` of the job's bar."""
     total = total_frames(clips, rate)
-    muxer, codec = FORMATS[fmt]
-    partial = out_path + ".part"
-
-    encoder = subprocess.Popen(
-        [
-            tool("ffmpeg"), "-v", "error", "-nostdin", "-y", "-f", "f32le",
-            "-ar",
-            str(rate), "-ac",
-            str(channels), "-i", "-", *tempo_args(speed), *codec, "-f", muxer, partial
-        ],
-        stdin=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=NO_WINDOW,
-    )
+    encoder = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                               creationflags=NO_WINDOW)
     assert encoder.stdin is not None and encoder.stderr is not None
     done = 0
     try:
@@ -110,12 +151,12 @@ def render(clips: list[Clip], sources: Mapping[str, Source], out_path: str,
             encoder.stdin.write(block.tobytes())
             done += len(block)
             if job is not None:
-                job.report(done / total, "Exporting")
+                job.report(low + (high - low) * done / total, stage)
         encoder.stdin.close()
-        error = encoder.stderr.read().decode(errors="replace").strip()
+        printed = encoder.stderr.read().decode(errors="replace").strip()
         if encoder.wait() != 0:
-            raise MediaError(error or "Export failed.")
-        os.replace(partial, out_path)
+            raise MediaError(printed or "Export failed.")
+        return printed
     except BrokenPipeError as error:  # the encoder died: its stderr says why
         detail = encoder.stderr.read().decode(errors="replace").strip()
         raise MediaError(detail or "The encoder stopped unexpectedly.") from error
@@ -123,6 +164,79 @@ def render(clips: list[Clip], sources: Mapping[str, Source], out_path: str,
         if encoder.poll() is None:  # cancelled or failed mid-run
             encoder.kill()
             encoder.wait()
+
+
+def _input_args(rate: int, channels: int) -> list[str]:
+    return ["-f", "f32le", "-ar", str(rate), "-ac", str(channels), "-i", "-"]
+
+
+def _measure(clips: list[Clip], sources: Mapping[str, Source], rate: int, channels: int,
+             speed: float, mono: bool, job: Job | None, low: float, high: float) -> dict[str, float]:
+    chain = _filter_args(speed, channels, mono, rate,
+                         f"loudnorm=I=-16:TP={TRUE_PEAK}:LRA={_LRA}:print_format=json")
+    command = [tool("ffmpeg"), "-hide_banner", "-nostats", "-v", "info", "-nostdin",
+               *_input_args(rate, channels), *chain, "-f", "null", "-"]
+    printed = _pump(command, clips, sources, rate, channels, job, "Measuring loudness", low, high)
+    blocks = re.findall(r"\{[^{}]*\}", printed)
+    if not blocks:
+        raise MediaError("Could not measure the loudness.")
+    data = json.loads(blocks[-1])
+
+    def number(key: str) -> float:
+        try:
+            return float(data[key])
+        except (KeyError, TypeError, ValueError):
+            return math.nan
+
+    return {"integrated": number("input_i"), "truePeak": number("input_tp"),
+            "range": number("input_lra"), "threshold": number("input_thresh"),
+            "offset": number("target_offset")}
+
+
+def measure_loudness(clips: list[Clip], sources: Mapping[str, Source], job: Job | None = None,
+                     speed: float = 1.0, mono: bool = False) -> dict[str, float]:
+    """How loud the timeline is as exported: ``integrated`` (LUFS), ``truePeak`` (dBTP)
+    and ``range`` (LU). ``-inf`` for integrated means silence."""
+    rate, channels = stream_layout(clips, sources)
+    stats = _measure(clips, sources, rate, channels, check_speed(speed), mono, job, 0.0, 1.0)
+    return {key: stats[key] for key in ("integrated", "truePeak", "range")}
+
+
+def _loudnorm(target: float, stats: dict[str, float]) -> str | None:
+    """The second-pass filter that brings the measured audio to ``target`` LUFS, or
+    None if there is nothing to measure (silence)."""
+    if not all(math.isfinite(stats[key]) for key in ("integrated", "truePeak", "range", "threshold", "offset")):
+        return None
+    return (f"loudnorm=I={target:g}:TP={TRUE_PEAK}:LRA={_LRA}:measured_I={stats['integrated']}"
+            f":measured_TP={stats['truePeak']}:measured_LRA={stats['range']}"
+            f":measured_thresh={stats['threshold']}:offset={stats['offset']}:linear=true:print_format=none")
+
+
+def render(clips: list[Clip], sources: Mapping[str, Source], out_path: str,
+           fmt: str, job: Job | None = None, speed: float = 1.0,
+           loudness: float | None = None, mono: bool = False,
+           bitrate: str | None = None) -> str:
+    """Writes the clips, in order, to ``out_path`` and returns that path. The
+    result plays ``speed`` times faster (same pitch) and is that much shorter.
+    With ``loudness`` (LUFS) the level is measured first and then set to that
+    value; ``mono`` mixes both channels into one; ``bitrate`` fixes a lossy format's."""
+    if fmt not in FORMATS:
+        raise ValueError(f"Unsupported format {fmt!r}.")
+    speed = check_speed(speed)
+    rate, channels = stream_layout(clips, sources)
+    muxer = FORMATS[fmt][0]
+    partial = out_path + ".part"
+    norm, low = None, 0.0
+    if loudness is not None:  # two passes: measure, then encode at the right level
+        stats = _measure(clips, sources, rate, channels, speed, mono, job, 0.0, 0.45)
+        norm, low = _loudnorm(loudness, stats), 0.5
+    command = [tool("ffmpeg"), "-v", "error", "-nostdin", "-y", *_input_args(rate, channels),
+               *_filter_args(speed, channels, mono, rate, norm), *codec_args(fmt, bitrate),
+               "-f", muxer, partial]
+    try:
+        _pump(command, clips, sources, rate, channels, job, "Exporting", low, 1.0)
+        os.replace(partial, out_path)
+    finally:
         if os.path.exists(partial):
             os.unlink(partial)
     return out_path

@@ -372,3 +372,74 @@ def test_fade_values_are_checked(make_source):
     for bad in ({"fadeIn": -1}, {"fadeOut": 2}, {"fadeIn": "x"}, {"fadeIn": float("nan")}):
         with pytest.raises(ValueError):
             parse_clips([{"source": src.id, "start": 0, "end": 1, **bad}], sources)
+
+
+def tone(seconds, level, hz=440):
+    return (level * np.sin(2 * np.pi * hz * np.arange(int(seconds * RATE)) / RATE)).astype("f4")
+
+
+def loudness_of_file(path):
+    from audiosphere.engine.media import Source
+    from audiosphere.engine.render import measure_loudness
+    source = Source("s1", path, media.probe(path))
+    return measure_loudness([Clip("s1", 0.0, source.info.duration)], {"s1": source})
+
+
+def test_the_loudness_of_the_timeline_can_be_measured(make_source):
+    from audiosphere.engine.render import measure_loudness
+    quiet, loud = make_source(tone(6, 0.05)), make_source(tone(6, 0.4))
+    low = measure_loudness([Clip(quiet.id, 0, 6)], {quiet.id: quiet})
+    high = measure_loudness([Clip(loud.id, 0, 6)], {loud.id: loud})
+    assert high["integrated"] - low["integrated"] == pytest.approx(20 * np.log10(8), abs=0.3)  # 18 dB louder
+    assert -40 < low["integrated"] < high["integrated"] < 0 and high["truePeak"] < 0
+    silent = make_source(np.zeros(RATE * 3, dtype="f4"))
+    assert measure_loudness([Clip(silent.id, 0, 3)], {silent.id: silent})["integrated"] == float("-inf")
+
+
+@pytest.mark.parametrize("target", [-16.0, -23.0])
+def test_export_can_set_the_loudness(make_source, tmp_path, target):
+    src = make_source(tone(8, 0.05))
+    out = render([Clip(src.id, 0, 8)], {src.id: src}, str(tmp_path / "o.wav"), "wav", loudness=target)
+    assert loudness_of_file(out)["integrated"] == pytest.approx(target, abs=0.7)
+    data, rate = read(out)
+    assert rate == RATE and len(data) == 8 * RATE  # same rate and length as without it
+
+
+def test_loudness_reports_both_passes_and_silence_is_left_alone(make_source, tmp_path):
+    src = make_source(tone(4, 0.1))
+    job = Job("j1", "export")
+    seen = []
+    original = job.report
+    job.report = lambda progress, stage=None: (seen.append((round(progress, 2), stage)), original(progress, stage))[1]
+    render([Clip(src.id, 0, 4)], {src.id: src}, str(tmp_path / "o.wav"), "wav", job, loudness=-16.0)
+    stages = [stage for _, stage in seen]
+    assert stages.index("Exporting") > stages.index("Measuring loudness")
+    assert max(p for p, s in seen if s == "Measuring loudness") <= 0.45 and seen[-1][0] == 1.0
+    quiet = make_source(np.zeros(RATE * 2, dtype="f4"))
+    out = render([Clip(quiet.id, 0, 2)], {quiet.id: quiet}, str(tmp_path / "s.wav"), "wav", loudness=-16.0)
+    assert np.abs(read(out)[0]).max() == 0.0  # nothing to measure: written as it is
+
+
+def test_mono_mixes_both_channels_into_one_and_a_bitrate_fixes_the_size(make_source, tmp_path):
+    left, right = tone(4, 0.4), tone(4, 0.1, 660)
+    src = make_source(np.stack([left, right], axis=1))
+    out = render([Clip(src.id, 0, 4)], {src.id: src}, str(tmp_path / "m.wav"), "wav", mono=True)
+    data, _ = read(out)
+    assert data.ndim == 1 or data.shape[1] == 1
+    assert np.abs(data.reshape(-1) - 0.5 * (left + right)).max() < 0.01  # the plain average
+    small = render([Clip(src.id, 0, 4)], {src.id: src}, str(tmp_path / "s.mp3"), "mp3", bitrate="64k")
+    large = render([Clip(src.id, 0, 4)], {src.id: src}, str(tmp_path / "l.mp3"), "mp3", bitrate="256k")
+    assert os.path.getsize(large) > 2.5 * os.path.getsize(small)
+    assert abs(media.probe(small).duration - 4.0) < 0.2
+
+
+def test_export_options_are_checked():
+    from audiosphere.engine.render import check_options, codec_args
+    assert check_options(None) == (None, False, None)
+    assert check_options({"loudness": -16, "mono": True, "bitrate": "96k"}) == (-16.0, True, "96k")
+    for bad in ({"loudness": 3}, {"loudness": "x"}, {"loudness": True}, {"mono": 1}, {"bitrate": "1k"}, {"extra": 1}, "x"):
+        with pytest.raises(ValueError):
+            check_options(bad)
+    assert codec_args("mp3", "64k") == ["-c:a", "libmp3lame", "-b:a", "64k"]
+    assert codec_args("flac", "64k") == ["-c:a", "flac"]  # a lossless format has no bitrate
+    assert codec_args("mp3") == ["-c:a", "libmp3lame", "-q:a", "2"]

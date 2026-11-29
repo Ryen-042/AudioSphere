@@ -21,6 +21,7 @@ import {
 import { parseTimestamps, estimateBytes, formatBytes, formatDuration, formatEta, formatOfName, formatTime, plainDuration, stepSpeed, tickInterval, tickLabel } from "./format.ts";
 import { continues, fitFades, setFades } from "./edit.ts";
 import { applyPlan } from "./silence.ts";
+import { DEFAULT_EXPORT, edited, exportOptions, formatLufs, prefsFromSettings, settingsFromPrefs, withPreset } from "./exportSettings.ts";
 import { LAYER_COLORS, defaultOffset, layerAxis, nextLayerColor } from "./waveform.ts";
 import { canRedo, canUndo, commit, createHistory, MAX_UNDO, redo, undo } from "./history.ts";
 import { canGroup, initialState, materializeRange, reducer, clipsOf, removeBlocker, targetClips } from "./state.ts";
@@ -564,4 +565,23 @@ test("setting a fade is clamped, makes room by shortening the other fade, and re
   assert.equal(run(s, { type: "fade", edge: "in", seconds: 1.5 }).history, s.history); // no new undo step
   assert.equal(clipsOf(run(s, { type: "undo" }))[0]!.fadeIn, undefined);
   assert.equal(clipsOf(run(s, { type: "fadeClip", id, edge: "out", seconds: 2 }))[0]!.fadeOut, 2);
+});
+
+test("export settings: a preset fills in the choices, a change by hand makes them custom, a bitrate only counts when lossy", () => {
+  const voice = { id: "voice", name: "Voice", description: "", format: "mp3" as const, loudness: -16, mono: true, bitrate: "64k" };
+  const s = withPreset({ ...DEFAULT_EXPORT, speed: 1.5 }, voice);
+  assert.deepEqual([s.preset, s.format, s.loudness, s.mono, s.bitrate, s.speed], ["voice", "mp3", -16, true, "64k", 1.5]); // speed is kept
+  assert.equal(edited(s, { mono: false }).preset, "custom");
+  assert.deepEqual(exportOptions(s), { loudness: -16, mono: true, bitrate: "64k" });
+  assert.equal(exportOptions({ ...s, format: "flac" }).bitrate, null); // a lossless format has none
+  const prefs = { ...prefsFromSettings(s), autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null };
+  assert.deepEqual(settingsFromPrefs(prefs as Parameters<typeof settingsFromPrefs>[0]), s); // what is saved is what comes back
+  assert.equal(formatLufs(-19.44), "−19.4 LUFS");
+  assert.equal(formatLufs(null), "silence");
+});
+
+test("estimateBytes: a chosen bitrate sets the size of a lossy file and means nothing for a lossless one", () => {
+  assert.equal(estimateBytes("mp3", 80, 44100, 2, "64k"), 640_000);
+  assert.equal(estimateBytes("flac", 80, 44100, 2, "64k"), estimateBytes("flac", 80, 44100, 2));
+  assert.equal(estimateBytes("mp3", 80, 44100, 1), estimateBytes("mp3", 80, 44100, 2)); // lossy VBR estimate ignores channels
 });

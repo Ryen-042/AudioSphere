@@ -43,7 +43,10 @@ const gpuState = (): GpuStatus => ({
   ],
   downloadMb: gpuInstalled ? 0 : 2300, neededMb: gpuInstalled ? 3100 : 5400, installedMb: 3100, freeMb: 30000,
 });
-const prefs: Prefs = { autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null };
+const prefs: Prefs = {
+  autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null,
+  exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null,
+};
 const outputsOf = (method: string) => methods.find((m) => m.id === method)?.outputs ?? methods[0]!.outputs;
 
 function makeSource(name: string, duration: number, channels = 2, origin: string | null = null, generated = false, madeFrom: string | null = origin): Source {
@@ -135,6 +138,22 @@ export const mockApi: Api = {
     return delay(undefined);
   },
 
+  export_presets: () => delay([
+    { id: "podcast", name: "Podcast", description: "MP3 at -16 LUFS: the usual level for podcasts.", format: "mp3" as const, loudness: -16, mono: false, bitrate: null },
+    { id: "voice", name: "Voice, small file", description: "Mono MP3 at 64 kbps and -16 LUFS: speech in a small file.", format: "mp3" as const, loudness: -16, mono: true, bitrate: "64k" },
+    { id: "streaming", name: "Streaming", description: "M4A at -14 LUFS: the level music and video services aim for.", format: "m4a" as const, loudness: -14, mono: false, bitrate: null },
+    { id: "archive", name: "Archive (lossless)", description: "FLAC with the level left as it is.", format: "flac" as const, loudness: null, mono: false, bitrate: null },
+  ]),
+  export_library(sourceIds) {
+    const id = `j${nextJob++}`;
+    jobs.set(id, { started: Date.now(), seconds: 3, kind: "export", cancelled: false, result: { folder: "C:\\Users\\you\\Music", done: sourceIds.length, failed: [] } });
+    return delay(id);
+  },
+  measure_loudness() {
+    const id = `j${nextJob++}`;
+    jobs.set(id, { started: Date.now(), seconds: 2, kind: "measure", cancelled: false, result: { integrated: -21.3, truePeak: -2.1, range: 6.4 } });
+    return delay(id);
+  },
   export_source(sourceId: string, format, speed) {
     return this.export_audio([{ source: sourceId, start: 0, end: 1, gainDb: 0, wet: 1 }], format, speed);
   },

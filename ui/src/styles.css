@@ -235,6 +235,11 @@ input[type="number"]:disabled, select:disabled { opacity: 0.5; }
   border-radius: 50%; background: var(--playhead); opacity: 0.55; cursor: ew-resize; touch-action: none;
 }
 .fade-handle:hover, .fade-handle:focus-visible, .fade-handle.selected { opacity: 1; }
+.export-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 14px; margin: 10px 0; }
+.export-grid label { display: grid; gap: 4px; color: var(--muted); }
+.export-grid select, .export-grid input { color: var(--text); }
+.scope { border: 0; padding: 0; margin: 6px 0 4px; display: grid; gap: 4px; }
+.loudness-line { display: flex; align-items: center; gap: 12px; margin: 8px 0; flex-wrap: wrap; }
 .clip.processing { background-image: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.12) 0 8px, transparent 8px 16px); }
 .progress { flex: 1; height: 8px; min-width: 80px; border-radius: 99px; background: var(--raised); overflow: hidden; }
 .progress-fill { height: 100%; background: var(--accent); transition: width 0.35s ease; }

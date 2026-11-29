@@ -36,12 +36,50 @@ export interface Clip {
 /** What the engine receives: a clip without the UI-only id. */
 export type ClipDto = Omit<Clip, "id">;
 
+/** What the export dialog sets. */
+export interface ExportSettings {
+  /** "custom", or the id of a ready-made preset the settings came from. */
+  preset: string;
+  format: Format;
+  /** Times normal; the file plays this much faster at the same pitch. */
+  speed: number;
+  /** LUFS to bring the file to, or null to leave the level. */
+  loudness: number | null;
+  mono: boolean;
+  /** A lossy format's bitrate ("128k"), or null for its usual quality. */
+  bitrate: string | null;
+}
+
+/** What the engine is told besides the format and speed. */
+export interface ExportOptions {
+  loudness: number | null;
+  mono: boolean;
+  bitrate: string | null;
+}
+
+export interface ExportPreset {
+  id: string;
+  name: string;
+  description: string;
+  format: Format;
+  loudness: number | null;
+  mono: boolean;
+  bitrate: string | null;
+}
+
+/** How loud the timeline is: LUFS, dBTP and LU; null for silence. */
+export interface LoudnessReading {
+  integrated: number | null;
+  truePeak: number | null;
+  range: number | null;
+}
+
 export const FORMATS = ["wav", "flac", "mp3", "m4a", "ogg"] as const;
 export type Format = (typeof FORMATS)[number];
 
 export interface JobState {
   id: string;
-  kind: "export" | "isolate" | "combine" | "benchmark" | "download";
+  kind: "export" | "isolate" | "combine" | "benchmark" | "download" | "measure";
   /** "queued": waiting for its turn behind other model jobs. */
   status: "queued" | "running" | "done" | "error" | "cancelled";
   /** For a queued job: its place in the line (1 = next). */

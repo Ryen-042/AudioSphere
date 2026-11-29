@@ -41,6 +41,18 @@ def _whole(low: int, high: int, nullable: bool = False) -> Callable[[Any], bool]
     return check
 
 
+def _number(low: float, high: float, nullable: bool = False) -> Callable[[Any], bool]:
+    def check(value: Any) -> bool:
+        if value is None:
+            return nullable
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
+    return check
+
+
+def _one_of(choices: tuple[str, ...], nullable: bool = False) -> Callable[[Any], bool]:
+    return lambda value: (nullable and value is None) or (isinstance(value, str) and value in choices)
+
+
 # name -> (default, check)
 PREFS: dict[str, tuple[Any, Callable[[Any], bool]]] = {
     "autosave": (True, _flag),                    # keep autosaved projects (the history)
@@ -48,6 +60,13 @@ PREFS: dict[str, tuple[Any, Callable[[Any], bool]]] = {
     "libraryWidth": (320, _whole(220, 700)),      # px
     "libraryHidden": (False, _flag),
     "trackHeight": (None, _whole(110, 700, True)),  # px of the main waveform; None = fill the space
+    # the export dialog's last choices
+    "exportFormat": ("wav", _one_of(("wav", "flac", "mp3", "m4a", "ogg"))),
+    "exportSpeed": (1.0, _number(0.5, 3.0)),
+    "exportLoudness": (None, _number(-30.0, -5.0, True)),  # LUFS; None = leave the level
+    "exportMono": (False, _flag),
+    "exportBitrate": (None, _one_of(("64k", "96k", "128k", "192k", "256k", "320k"), True)),
+    "exportPreset": ("custom", _one_of(("custom", "podcast", "voice", "streaming", "archive"))),
 }
 
 

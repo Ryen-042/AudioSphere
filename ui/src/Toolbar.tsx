@@ -3,8 +3,7 @@ import { GAIN_MAX_DB, GAIN_MIN_DB } from "./edit.ts";
 import type { HistoryEntry } from "./api.ts";
 import { formatSpeed, formatTime, formatWhen, SPEEDS } from "./format.ts";
 import { Icon } from "./icons.tsx";
-import { FORMATS } from "./types.ts";
-import type { Format, PreviewMode } from "./types.ts";
+import type { PreviewMode } from "./types.ts";
 
 interface Props {
   playing: boolean;
@@ -39,15 +38,11 @@ interface Props {
   /** Tasks are running: opening or replacing a project waits for them. */
   locked: boolean;
   hasClips: boolean;
-  format: Format;
-  onFormat(format: Format): void;
-  /** Estimated size of the export, e.g. "≈ 7.6 MB". */
-  exportSize: string;
+  /** There are files in the library (the export dialog can export them all). */
+  hasLibrary: boolean;
   /** Playback speed (times normal) and the speed the export is made at. */
   speed: number;
   onSpeed(speed: number): void;
-  exportSpeed: number;
-  onExportSpeed(speed: number): void;
   onSplit(): void;
   onDelete(): void;
   onIsolate(): void;
@@ -514,36 +509,9 @@ export function Toolbar(p: Props) {
         <IconButton icon="fit" label="Fit timeline to window" disabled={!p.hasClips} onClick={p.onFit} />
       </div>
       <div className="group">
-        <select
-          value={p.format}
-          onChange={(e) => p.onFormat(e.target.value as Format)}
-          aria-label="Export format"
-        >
-          {FORMATS.map((f) => (
-            <option key={f} value={f}>
-              {f.toUpperCase()}
-            </option>
-          ))}
-        </select>
-        <select
-          value={p.exportSpeed}
-          onChange={(e) => p.onExportSpeed(Number(e.target.value))}
-          aria-label="Export speed"
-          title="Export at this speed: the file plays this much faster, with the same pitch"
-        >
-          {SPEEDS.map((s) => (
-            <option key={s} value={s}>
-              {`${formatSpeed(s)} speed`}
-            </option>
-          ))}
-        </select>
-        {p.exportSize && (
-          <span className="muted" title="Estimated size of the exported file">
-            {p.exportSize}
-          </span>
-        )}
-        <button type="button" className="btn primary" disabled={!p.hasClips} onClick={p.onExport}>
-          <Icon name="export" /> Export
+        <button type="button" className="btn primary" disabled={!p.hasClips && !p.hasLibrary} onClick={p.onExport}
+          title="Choose the format, loudness and more, then export">
+          <Icon name="export" /> Export…
         </button>
       </div>
       </div>

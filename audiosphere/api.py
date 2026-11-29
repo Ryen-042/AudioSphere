@@ -23,7 +23,7 @@ import webview
 from dataclasses import replace
 
 from audiosphere import gpu, prefs
-from audiosphere.engine import benchmark, custom, isolate, media, methods, render, separate
+from audiosphere.engine import benchmark, custom, isolate, media, methods, presets, render, separate
 from audiosphere.engine.jobs import Jobs
 from audiosphere.engine.media import Source
 from audiosphere.engine.preview import PreviewServer
@@ -33,6 +33,7 @@ from audiosphere.paths import combined_dir, isolated_dir
 
 PROJECT_VERSION = 1
 _MAX_PARTS = 100
+_MAX_LIBRARY_EXPORT = 500
 _MAX_LAYERS = 6
 
 
@@ -356,25 +357,36 @@ class Api:
     def cancel_job(self, job_id: str) -> None:
         self._jobs.cancel(job_id)
 
-    def export_audio(self, clips: Any, fmt: str, speed: float = 1.0) -> str | None:
-        """Asks where to save, then renders (``speed`` times faster, same pitch).
-        Returns a job id, or None if the user cancelled the dialog."""
-        return self._export(clips, fmt, "AudioSphere export", speed)
+    def export_presets(self) -> list[dict[str, Any]]:
+        return presets.as_dicts()
 
-    def export_source(self, source_id: str, fmt: str, speed: float = 1.0) -> str | None:
+    def export_audio(self, clips: Any, fmt: str, speed: float = 1.0, options: Any = None) -> str | None:
+        """Asks where to save, then renders (``speed`` times faster, same pitch;
+        ``options``: loudness in LUFS, mono, bitrate). Returns a job id, or None if
+        the user cancelled the dialog."""
+        return self._export(clips, fmt, "AudioSphere export", speed, options)
+
+    def export_source(self, source_id: str, fmt: str, speed: float = 1.0, options: Any = None) -> str | None:
         """Exports one whole audio file (for example an isolated voice) without
         putting it on the timeline. Returns like ``export_audio``."""
         source = self._source(source_id)
         clips = [{"source": source_id, "start": 0.0, "end": source.info.duration}]
-        # "clip.wav (voice)" -> "clip (voice)"; keep the name valid for Windows
-        name = re.sub(r"\.[A-Za-z0-9]+(?= \()", "", self._names[source_id])
-        return self._export(clips, fmt, re.sub(r'[<>:"/\\|?*]', "_", name), speed)
+        return self._export(clips, fmt, self._file_stem(source_id), speed, options)
 
-    def _export(self, clips: Any, fmt: str, filename: str, speed: float) -> str | None:
+    def _file_stem(self, source_id: str) -> str:
+        """A library name as a Windows file name: "clip.wav (voice)" -> "clip (voice)"."""
+        name = self._names[source_id]
+        name = re.sub(r"\.[A-Za-z0-9]{1,5}(?= \()", "", name)  # an extension in the middle
+        name = re.sub(r"\.(wav|mp3|flac|m4a|aac|ogg|opus|wma|mp4|mov|mkv|webm)$", "", name, flags=re.I)
+        name = re.sub(r'[<>:"/\\|?*]', "_", name).strip(" .")
+        return name or "audio"
+
+    def _export(self, clips: Any, fmt: str, filename: str, speed: float, options: Any = None) -> str | None:
         assert self._window is not None
         if fmt not in render.FORMATS:
             raise ValueError(f"Unsupported format {fmt!r}.")
         render.check_speed(speed)
+        render.check_options(options)
         parse_clips(clips, self._sources_snapshot())  # fail before the dialog
         path = _first(
             self._window.create_file_dialog(
@@ -385,22 +397,81 @@ class Api:
             return None
         if not path.lower().endswith(f".{fmt}"):
             path += f".{fmt}"
-        return self._start_export(clips, fmt, path, speed)
+        return self._start_export(clips, fmt, path, speed, options)
 
     def _sources_snapshot(self) -> dict[str, Source]:
         with self._lock:
             return dict(self._sources)
 
-    def _start_export(self, clips: Any, fmt: str, path: str, speed: float = 1.0) -> str:
+    def _start_export(self, clips: Any, fmt: str, path: str, speed: float = 1.0,
+                      options: Any = None) -> str:
         speed = render.check_speed(speed)
+        loudness, mono, bitrate = render.check_options(options)
         sources = self._sources_snapshot()
         parsed = self._with_dry(parse_clips(clips, sources), self._origins())
 
         def work(job):
-            render.render(parsed, sources, path, fmt, job, speed)
+            render.render(parsed, sources, path, fmt, job, speed, loudness, mono, bitrate)
             return {"path": path}
 
         return self._jobs.start("export", work)
+
+    def export_library(self, source_ids: Any, fmt: str, speed: float = 1.0, options: Any = None) -> str | None:
+        """Exports each of the given library files, as it is, into a folder the person
+        picks (a name already taken there gets a number). Returns a job id, or None
+        if the dialog was cancelled. The result is ``{"folder", "done", "failed"}``."""
+        assert self._window is not None
+        if fmt not in render.FORMATS:
+            raise ValueError(f"Unsupported format {fmt!r}.")
+        speed = render.check_speed(speed)
+        loudness, mono, bitrate = render.check_options(options)
+        if not isinstance(source_ids, list) or not source_ids or len(source_ids) > _MAX_LIBRARY_EXPORT:
+            raise ValueError("Choose the files to export.")
+        wanted = [self._source(source_id) for source_id in dict.fromkeys(source_ids)]
+        folder = _first(self._window.create_file_dialog(webview.FileDialog.FOLDER))
+        if folder is None:
+            return None
+        taken: set[str] = set()
+        plan = []
+        for source in wanted:
+            stem = self._file_stem(source.id)
+            name, number = stem, 1
+            while name.lower() in taken or os.path.exists(os.path.join(folder, f"{name}.{fmt}")):
+                number += 1
+                name = f"{stem} ({number})"
+            taken.add(name.lower())
+            plan.append((source, os.path.join(folder, f"{name}.{fmt}")))
+        origins = self._origins()
+
+        def work(job):
+            failed = []
+            for index, (source, path) in enumerate(plan):
+                clips = self._with_dry(parse_clips(
+                    [{"source": source.id, "start": 0.0, "end": source.info.duration}], {source.id: source}), origins)
+                try:
+                    render.render(clips, {source.id: source}, path, fmt, _Slice(job, index, len(plan)),
+                                  speed, loudness, mono, bitrate)
+                except (media.MediaError, OSError, ValueError) as error:
+                    failed.append({"name": self._names[source.id], "error": str(error)})
+            return {"folder": folder, "done": len(plan) - len(failed), "failed": failed}
+
+        return self._jobs.start("export", work)
+
+    def measure_loudness(self, clips: Any, speed: float = 1.0, options: Any = None) -> str:
+        """Measures how loud the timeline is as it would be exported. Returns the job
+        id; the result is ``{"integrated", "truePeak", "range"}`` (LUFS, dBTP, LU)."""
+        speed = render.check_speed(speed)
+        _, mono, _ = render.check_options(options)
+        sources = self._sources_snapshot()
+        parsed = self._with_dry(parse_clips(clips, sources), self._origins())
+
+        def work(job):
+            found = render.measure_loudness(parsed, sources, job, speed, mono)
+            # -inf (silence) is not JSON: say None
+            return {key: (value if value == value and abs(value) != float("inf") else None)
+                    for key, value in found.items()}
+
+        return self._jobs.start("measure", work)
 
     def isolation_methods(self) -> list[dict[str, Any]]:
         """The ways to isolate audio, with what each does, its pros and cons and

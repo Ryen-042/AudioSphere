@@ -13,6 +13,7 @@ const LABELS: Record<JobState["kind"], string> = {
   benchmark: "Model test progress",
   download: "GPU download progress",
   export: "Export progress",
+  measure: "Loudness measurement progress",
 };
 
 export function JobBar({ job, onCancel }: Props) {

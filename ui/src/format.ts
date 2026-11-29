@@ -62,8 +62,10 @@ export function tickInterval(pxPerSec: number, minPx = 90): number {
 
 /** Rough size of an export, in bytes. WAV is exact; the lossy formats use the
  * engine's encoder settings (MP3 VBR ~190 kbps, AAC 192 kbps, Vorbis ~160 kbps). */
-export function estimateBytes(format: string, seconds: number, rate: number, channels: number): number {
+export function estimateBytes(format: string, seconds: number, rate: number, channels: number, bitrate: string | null = null): number {
   const wav = seconds * rate * channels * 2;
+  const fixed = bitrate && (format === "mp3" || format === "m4a" || format === "ogg") ? Number.parseInt(bitrate, 10) * 1000 : 0;
+  if (fixed > 0) return (seconds * fixed) / 8; // a chosen bitrate sets the size
   switch (format) {
     case "wav":
       return wav + 44;
