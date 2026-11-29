@@ -1,6 +1,20 @@
 /** Typed access to the Python engine exposed by pywebview (`window.pywebview.api`). */
 import type { ClipDto, Format, GpuStatus, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
 
+/** One automatic copy of the work: the first imported file's name and when it was last edited (seconds since 1970). */
+export interface HistoryEntry {
+  id: string;
+  title: string;
+  modified: number;
+  clean: boolean;
+}
+
+export interface RecentProject {
+  name: string;
+  folder: string;
+  modified: number;
+}
+
 export interface Api {
   hardware(): Promise<Hardware>;
   /** Publishes the timeline; resolves to the URL of a seekable WAV that plays it. */
@@ -29,12 +43,17 @@ export interface Api {
   set_dirty(dirty: boolean): Promise<void>;
   /** Keeps an automatic copy of the timeline. */
   autosave(clips: ClipDto[]): Promise<void>;
-  /** When an automatic copy was written (seconds since 1970), if there is one to offer. */
-  recovery_info(): Promise<{ modified: number } | null>;
-  restore_recovery(): Promise<OpenResult>;
-  discard_recovery(): Promise<void>;
+  /** The newest automatic copy that was left unsaved, to offer at start-up. */
+  recovery_info(): Promise<HistoryEntry | null>;
+  /** Every automatic copy, newest first. */
+  history(): Promise<HistoryEntry[]>;
+  /** Opens a copy (null if the person declined losing unsaved edits). It stays in the history. */
+  restore_history(id: string): Promise<OpenResult | null>;
+  delete_history(id: string): Promise<void>;
+  /** The timeline was saved, replaced or emptied: its copy is kept but not offered at start-up. */
+  end_session(): Promise<void>;
   /** The projects opened or saved last, newest first. */
-  recent_projects(): Promise<{ name: string; folder: string }[]>;
+  recent_projects(): Promise<RecentProject[]>;
   open_recent(index: number): Promise<OpenResult | null>;
   /** The folder to copy extra isolation models into. */
   models_folder(): Promise<string>;

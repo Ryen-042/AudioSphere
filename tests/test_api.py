@@ -666,17 +666,63 @@ def test_a_file_can_be_removed_from_the_library_unless_others_come_from_it(api, 
         api.remove_source(imported["id"])
 
 
-def test_the_automatic_copy_brings_the_timeline_back(api, imported, tmp_path, monkeypatch):
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
-    assert api.recovery_info() is None
+def test_every_session_keeps_its_own_automatic_copy(api, imported):
+    assert api.history() == [] and api.recovery_info() is None
     api.autosave([full_clip(imported)])
-    assert api.recovery_info()["modified"] > 0
+    api.autosave([full_clip(imported), full_clip(imported)])  # same session: replaced
+    [entry] = api.history()
+    assert entry["title"] == "talk.wav" and entry["modified"] > 0 and not entry["clean"]
+    assert api.recovery_info()["id"] == entry["id"]
+
+    api.end_session()  # saved or replaced: kept, but no longer offered
+    assert api.recovery_info() is None and api.history()[0]["clean"]
+    api.autosave([full_clip(imported)])  # a new session never overwrites the old copy
+    assert len(api.history()) == 2
+
+
+def test_restoring_a_copy_leaves_it_in_the_history(api, imported):
+    api.autosave([full_clip(imported)])
+    [entry] = api.history()
     fresh = Api(isolator=FakeIsolator())
-    restored = fresh.restore_recovery()
+    restored = fresh.restore_history(entry["id"])
     assert len(restored["clips"]) == 1 and restored["sources"][0]["name"] == "talk.wav"
-    api.discard_recovery()
-    assert api.recovery_info() is None
-    api.discard_recovery()  # nothing left: not an error
+    assert fresh.recovery_info() is None  # handled
+    assert [e["id"] for e in fresh.history()] == [entry["id"]]  # still listed
+    fresh.autosave(restored["clips"])  # further edits are a different entry
+    assert len(fresh.history()) == 2
+    fresh.delete_history(entry["id"])
+    fresh.delete_history(entry["id"])  # already gone: not an error
+    assert len(fresh.history()) == 1
+    for bad in ("../x", "", None, "20260101-000000-zzzzzz"):
+        with pytest.raises(ValueError):
+            fresh.restore_history(bad)
+
+
+def test_the_history_keeps_only_the_newest_copies(api, imported, monkeypatch):
+    from audiosphere import api as api_module
+    monkeypatch.setattr(api_module, "_MAX_HISTORY", 3)
+    for _ in range(5):
+        api.autosave([full_clip(imported)])
+        api.end_session()
+        time.sleep(0.02)
+    assert len(api.history()) == 3
+
+
+def test_the_old_single_recovery_file_becomes_a_history_entry(api, imported):
+    from audiosphere.paths import recovery_file
+    api._write_project([full_clip(imported)], str(recovery_file()), title="talk.wav", clean=False)
+    assert [e["title"] for e in api.history()] == ["talk.wav"] and not recovery_file().exists()
+
+
+def test_files_made_by_isolate_remember_what_they_came_from(api, imported, tmp_path):
+    result = wait(api, api.isolate(imported["id"]))["result"]
+    assert result["voice"]["madeFrom"] == result["background"]["madeFrom"] == imported["id"]
+    assert result["background"]["origin"] is None  # only the voice compares with its original
+    path = str(tmp_path / "grouped.asproj")
+    api._write_project([full_clip(imported)], path)
+    reopened = Api(isolator=FakeIsolator())._read_project(path)
+    made = {s["name"]: s["madeFrom"] for s in reopened["sources"]}
+    assert made["talk.wav (background)"] == imported["id"]
 
 
 def test_unsaved_edits_are_asked_about_only_when_there_are_some(api):
@@ -703,6 +749,7 @@ def test_recent_projects_are_remembered_newest_first(api, imported, tmp_path, mo
         api._remember(path)
     api._remember(first)  # used again: moves to the top, no duplicate
     assert [r["name"] for r in api.recent_projects()] == ["first", "second"]
+    assert all(r["modified"] > 0 for r in api.recent_projects())
     opened = api.open_recent(1)
     assert len(opened["clips"]) == 1
     assert [r["name"] for r in api.recent_projects()] == ["second", "first"]

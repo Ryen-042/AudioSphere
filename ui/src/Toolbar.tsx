@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { GAIN_MAX_DB, GAIN_MIN_DB } from "./edit.ts";
-import { formatSpeed, formatTime, SPEEDS } from "./format.ts";
+import type { HistoryEntry, RecentProject } from "./api.ts";
+import { formatSpeed, formatTime, formatWhen, SPEEDS } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import { FORMATS } from "./types.ts";
 import type { Format, PreviewMode } from "./types.ts";
@@ -61,8 +62,13 @@ interface Props {
   onSave(): void;
   onOpen(): void;
   /** Projects opened or saved lately, newest first. */
-  recent: { name: string; folder: string }[];
+  recent: RecentProject[];
+  /** Automatic copies of earlier work, newest first. */
+  history: HistoryEntry[];
+  /** The Open menu was opened (refresh its lists). */
+  onMenuOpen(): void;
   onOpenRecent(index: number): void;
+  onOpenHistory(id: string): void;
   onOptions(): void;
   /** The silence trimmer is open (its panel shows above the timeline). */
   trimming: boolean;
@@ -97,9 +103,12 @@ function IconButton(props: {
 /** Open a project, with a menu of the ones used lately. */
 function OpenButton(p: {
   busy: boolean;
-  recent: { name: string; folder: string }[];
+  recent: RecentProject[];
+  history: HistoryEntry[];
+  onMenuOpen(): void;
   onOpen(): void;
   onOpenRecent(index: number): void;
+  onOpenHistory(id: string): void;
 }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -138,13 +147,17 @@ function OpenButton(p: {
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={p.busy}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          if (!open) p.onMenuOpen();
+          setOpen((o) => !o);
+        }}
       >
         <Icon name="chevron" size={14} />
       </button>
       {open && (
-        <div className="menu" role="menu">
-          {p.recent.length === 0 && <p className="menu-note muted">No recent projects yet.</p>}
+        <div className="menu wide" role="menu">
+          <p className="menu-head muted">Saved projects</p>
+          {p.recent.length === 0 && <p className="menu-note muted">None yet. Save a project to list it here.</p>}
           {p.recent.map((r, i) => (
             <button
               key={`${r.folder}/${r.name}`}
@@ -156,7 +169,25 @@ function OpenButton(p: {
                 p.onOpenRecent(i);
               }}
             >
-              {r.name}
+              <span className="menu-name">{r.name}</span>
+              <span className="muted">{formatWhen(r.modified)}</span>
+            </button>
+          ))}
+          <p className="menu-head muted">Autosaved work</p>
+          {p.history.length === 0 && <p className="menu-note muted">Your work is kept here automatically as you edit.</p>}
+          {p.history.map((h) => (
+            <button
+              key={h.id}
+              type="button"
+              role="menuitem"
+              title={h.clean ? "Saved or replaced since" : "Was not saved in a project"}
+              onClick={() => {
+                setOpen(false);
+                p.onOpenHistory(h.id);
+              }}
+            >
+              <span className="menu-name">{h.title}</span>
+              <span className="muted">{formatWhen(h.modified)}</span>
             </button>
           ))}
         </div>
@@ -259,7 +290,7 @@ export function Toolbar(p: Props) {
     <header className="toolbar" role="toolbar" aria-label="Editing tools">
       <div className="toolbar-row">
       <div className="group">
-        <OpenButton busy={p.busy} recent={p.recent} onOpen={p.onOpen} onOpenRecent={p.onOpenRecent} />
+        <OpenButton busy={p.busy} recent={p.recent} history={p.history} onMenuOpen={p.onMenuOpen} onOpen={p.onOpen} onOpenRecent={p.onOpenRecent} onOpenHistory={p.onOpenHistory} />
         <IconButton icon="save" label="Save project" shortcut="Ctrl+S" disabled={!p.hasClips} onClick={p.onSave} text="Save" />
         <IconButton icon="settings" label="Options" onClick={p.onOptions} text="Options" />
       </div>

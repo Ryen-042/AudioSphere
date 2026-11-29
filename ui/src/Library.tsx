@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formatDuration } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import type { Source } from "./types.ts";
@@ -23,52 +23,68 @@ interface Props {
 
 const channelLabel = (n: number) => (n === 1 ? "mono" : n === 2 ? "stereo" : `${n} ch`);
 
-/** Files made by Isolate sit under the file they came from. */
+/** Files made by Isolate (the voice and the background) sit under the file they came from. */
 function arrange(sources: Source[]): { source: Source; from: Source | null }[] {
   const byId = new Map(sources.map((s) => [s.id, s]));
-  const isChild = (s: Source) => s.origin !== null && byId.has(s.origin);
+  const parentOf = (s: Source) => byId.get(s.madeFrom ?? s.origin ?? "") ?? null;
   const rows: { source: Source; from: Source | null }[] = [];
-  for (const root of sources.filter((s) => !isChild(s))) {
-    rows.push({ source: root, from: null });
-    for (const child of sources.filter((s) => s.origin === root.id)) rows.push({ source: child, from: root });
-  }
+  const seen = new Set<string>(); // a damaged project could make files point at each other
+  const add = (source: Source, from: Source | null) => {
+    if (seen.has(source.id)) return;
+    seen.add(source.id);
+    rows.push({ source, from });
+    for (const child of sources.filter((s) => parentOf(s) === source)) add(child, source);
+  };
+  for (const root of sources.filter((s) => parentOf(s) === null)) add(root, null);
   return rows;
 }
 
 /** The less common actions of one file, behind a "More" button. */
-function MoreMenu({ source, busy, onView, viewing, onExport, onRemove, blocker }: {
+function MoreMenu({ source, busy, onView, viewing, onExport }: {
   source: Source;
   busy: boolean;
   viewing: boolean;
   onView(): void;
   onExport(): void;
-  onRemove(): void;
-  blocker: string | null;
 }) {
-  const [open, setOpen] = useState<{ right: number; top?: number; bottom?: number } | null>(null);
+  const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  // The list scrolls and would clip the menu, so it is placed on the screen, above or below the button.
-  const toggle = () => {
-    if (open) return setOpen(null);
-    const rect = box.current!.getBoundingClientRect();
-    const below = window.innerHeight - rect.bottom > 170;
-    setOpen({ right: Math.max(8, window.innerWidth - rect.right), ...(below ? { top: rect.bottom + 4 } : { bottom: window.innerHeight - rect.top + 4 }) });
-  };
+  const menu = useRef<HTMLDivElement>(null);
+  const [place, setPlace] = useState<{ top: number; left: number } | null>(null);
+  // The list scrolls and would clip the menu, so it is placed on the screen: below the button if it fits,
+  // else above, and always inside the window.
+  useLayoutEffect(() => {
+    if (!open || !box.current || !menu.current) return setPlace(null);
+    const anchor = box.current.getBoundingClientRect();
+    const size = menu.current.getBoundingClientRect();
+    const margin = 8;
+    const clamp = (value: number, max: number) => Math.min(Math.max(value, margin), Math.max(margin, max));
+    const fitsBelow = anchor.bottom + 4 + size.height <= window.innerHeight - margin;
+    setPlace({
+      top: clamp(fitsBelow ? anchor.bottom + 4 : anchor.top - size.height - 4, window.innerHeight - size.height - margin),
+      left: clamp(anchor.right - size.width, window.innerWidth - size.width - margin),
+    });
+  }, [open]);
   useEffect(() => {
     if (!open) return;
     const outside = (e: Event) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(null);
+      if (!box.current?.contains(e.target as Node) && !menu.current?.contains(e.target as Node)) setOpen(false);
     };
-    const escape = (e: KeyboardEvent) => e.key === "Escape" && setOpen(null);
+    const close = () => setOpen(false);
+    const escape = (e: KeyboardEvent) => e.key === "Escape" && close();
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape);
+    window.addEventListener("resize", close);
+    document.addEventListener("scroll", close, true); // the list scrolled: the button moved
     return () => {
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("keydown", escape);
+      window.removeEventListener("resize", close);
+      document.removeEventListener("scroll", close, true);
     };
   }, [open]);
   const choose = (action: () => void) => () => {
-    setOpen(null);
+    setOpen(false);
     action();
   };
   return (
@@ -77,15 +93,15 @@ function MoreMenu({ source, busy, onView, viewing, onExport, onRemove, blocker }
         type="button"
         className="btn small"
         aria-haspopup="menu"
-        aria-expanded={open !== null}
+        aria-expanded={open}
         aria-label={`More actions for ${source.name}`}
         title="More actions"
-        onClick={toggle}
+        onClick={() => setOpen((o) => !o)}
       >
         <Icon name="more" size={14} />
       </button>
       {open && (
-        <div className="menu fixed" role="menu" style={open}>
+        <div className="menu fixed" role="menu" ref={menu} style={place ?? { top: 0, left: 0, visibility: "hidden" }}>
           <button type="button" role="menuitem" onClick={choose(onView)}
             title="Show its waveform below the timeline (show several to compare them)">
             {viewing ? "Hide waveform" : "Show waveform"}
@@ -96,11 +112,6 @@ function MoreMenu({ source, busy, onView, viewing, onExport, onRemove, blocker }
               Export this file…
             </button>
           )}
-          <button type="button" role="menuitem" disabled={blocker !== null} onClick={choose(onRemove)}>
-            Remove from library
-          </button>
-          {blocker && <p className="menu-note muted">{blocker}</p>}
-          {!blocker && <p className="menu-note muted">The file itself is not deleted.</p>}
         </div>
       )}
     </div>
@@ -122,6 +133,16 @@ export function Library({ sources, busy, onImport, onInsert, onIsolate, onExport
         <ul className="source-list">
           {arrange(sources).map(({ source, from }) => (
             <li key={source.id} className={from ? "source derived" : "source"}>
+              <button
+                type="button"
+                className="source-remove"
+                aria-label={`Remove ${source.name} from the library`}
+                aria-disabled={removeBlocker(source.id) !== null}
+                title={removeBlocker(source.id) ?? "Remove from the library (the file itself is not deleted)"}
+                onClick={() => onRemove(source.id)}
+              >
+                <Icon name="close" size={14} />
+              </button>
               <div className="source-name" title={source.name}>
                 {source.name}
               </div>
@@ -164,8 +185,6 @@ export function Library({ sources, busy, onImport, onInsert, onIsolate, onExport
                   viewing={viewingIds.includes(source.id)}
                   onView={() => onView(source.id)}
                   onExport={() => onExport(source.id)}
-                  onRemove={() => onRemove(source.id)}
-                  blocker={removeBlocker(source.id)}
                 />
               </div>
             </li>

@@ -7,6 +7,8 @@ export interface Source {
   channels: number;
   /** For an isolated voice: the source it was made from (the A side of A/B). */
   origin: string | null;
+  /** The file Isolate made this from (a voice and its background both have one); used to group the library. */
+  madeFrom?: string | null;
   /** For an isolated part: seconds into the origin where this file starts (0 if it is the whole file). */
   originOffset?: number;
   /** Made by AudioSphere (isolation output) rather than imported. */

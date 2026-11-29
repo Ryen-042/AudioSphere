@@ -45,8 +45,8 @@ const gpuState = (): GpuStatus => ({
 });
 const outputsOf = (method: string) => methods.find((m) => m.id === method)?.outputs ?? methods[0]!.outputs;
 
-function makeSource(name: string, duration: number, channels = 2, origin: string | null = null, generated = false): Source {
-  const source = { id: `s${nextSource++}`, name, duration, sampleRate: 48000, channels, origin, originOffset: 0, generated };
+function makeSource(name: string, duration: number, channels = 2, origin: string | null = null, generated = false, madeFrom: string | null = origin): Source {
+  const source = { id: `s${nextSource++}`, name, duration, sampleRate: 48000, channels, origin, madeFrom, originOffset: 0, generated };
   sources.set(source.id, source);
   return source;
 }
@@ -156,9 +156,17 @@ export const mockApi: Api = {
   set_dirty: () => delay(undefined),
   autosave: () => delay(undefined),
   recovery_info: () => delay(null),
-  restore_recovery: () => delay({ sources: [], clips: [] }),
-  discard_recovery: () => delay(undefined),
-  recent_projects: () => delay([{ name: "Episode 12", folder: "C:\\Projects" }, { name: "Interview cut", folder: "C:\\Projects" }]),
+  history: () => delay([
+    { id: "20261129-101500-aaaaaa", title: "interview.wav", modified: Date.now() / 1000 - 3600, clean: false },
+    { id: "20261128-170000-bbbbbb", title: "intro-music.mp3", modified: Date.now() / 1000 - 90000, clean: true },
+  ]),
+  restore_history: () => delay(null),
+  delete_history: () => delay(undefined),
+  end_session: () => delay(undefined),
+  recent_projects: () => delay([
+    { name: "Episode 12", folder: "C:\\Projects", modified: Date.now() / 1000 - 7200 },
+    { name: "Interview cut", folder: "C:\\Projects", modified: Date.now() / 1000 - 200000 },
+  ]),
   open_recent: () => delay(null),
 
   models_folder: () => delay("C:\\AudioSphere\\models\\separation"),
@@ -203,7 +211,7 @@ export const mockApi: Api = {
       const length = part.end - part.start;
       return {
         voice: makeSource(`${name} [part] (${wanted})`, length, 1, part.source, true),
-        background: makeSource(`${name} [part] (${removed})`, length, 1, null, true),
+        background: makeSource(`${name} [part] (${removed})`, length, 1, null, true, part.source),
       };
     });
     jobs.set(id, { started: Date.now(), seconds: 4, kind: "isolate", cancelled: false, result: { parts: made } });
@@ -216,7 +224,7 @@ export const mockApi: Api = {
     const id = `j${nextJob++}`;
     const result = {
       voice: makeSource(`${source?.name ?? "audio"} (${wanted})`, source?.duration ?? 1, 1, sourceId, true),
-      background: makeSource(`${source?.name ?? "audio"} (${removed})`, source?.duration ?? 1, 1, null, true),
+      background: makeSource(`${source?.name ?? "audio"} (${removed})`, source?.duration ?? 1, 1, null, true, sourceId),
     };
     jobs.set(id, { started: Date.now(), seconds: 6, kind: "isolate", cancelled: false, result });
     return delay(id);

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { errorMessage, getApi } from "./api.ts";
-import type { Api } from "./api.ts";
+import type { Api, HistoryEntry, RecentProject } from "./api.ts";
 import { clipsInRange, mergeRun, runOf, timelineDuration } from "./edit.ts";
 import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } from "./format.ts";
 import { Icon } from "./icons.tsx";
@@ -73,11 +73,12 @@ export function App() {
   const [offsets, setOffsets] = useState<Record<string, number>>({}); // start offsets set by hand
   const [showOriginal, setShowOriginal] = useState(false);
   // Work found from a session that closed with unsaved edits (offered at start-up).
-  const [recovery, setRecovery] = useState<{ modified: number } | null>(null);
+  const [recovery, setRecovery] = useState<HistoryEntry | null>(null);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
   // The timeline as last saved or opened; anything else on it is unsaved work.
   const [savedClips, setSavedClips] = useState<Clip[]>([]);
   const [loadToken, setLoadToken] = useState<{ n: number; saved: boolean }>({ n: 0, saved: true });
-  const [recent, setRecent] = useState<{ name: string; folder: string }[]>([]);
+  const [recent, setRecent] = useState<RecentProject[]>([]);
   const [missing, setMissing] = useState<MissingFile[] | null>(null);
   const [format, setFormatState] = useState<Format>("wav");
   const formatChosen = useRef(false); // once the user picks one, imports stop choosing for them
@@ -335,7 +336,9 @@ export function App() {
 
   const removeSource = (id: string) =>
     attempt(async () => {
-      if (!api || removeBlocker(stateRef.current, id) !== null) return;
+      if (!api) return;
+      const blocker = removeBlocker(stateRef.current, id);
+      if (blocker !== null) return notify("info", blocker);
       await api.remove_source(id);
       if (audition.loadedId === id) audition.stop();
       const rest = views.filter((v) => v.id !== id);
@@ -611,19 +614,32 @@ export function App() {
     }
     if (wasDirty.current) {
       wasDirty.current = false;
-      void api.discard_recovery().catch(() => {}); // saved or emptied: nothing left to recover
+      // saved, replaced or emptied: its copy stays in the history but is no longer offered at start-up
+      void api.end_session().catch(() => {});
     }
   }, [api, dirty, clips]);
 
   const restoreRecovery = () =>
     attempt(async () => {
       setRecovery(null);
-      if (api) showOpened(await api.restore_recovery(), false);
+      if (!api || !recovery) return;
+      const opened = await api.restore_history(recovery.id);
+      if (opened) showOpened(opened, false);
     });
   const discardRecovery = () => {
+    if (recovery) void api?.delete_history(recovery.id).catch(() => {});
     setRecovery(null);
-    void api?.discard_recovery().catch(() => {});
   };
+  const refreshMenus = () => {
+    void api?.recent_projects().then(setRecent).catch(() => {});
+    void api?.history().then(setHistory).catch(() => {});
+  };
+  const openHistory = (id: string) =>
+    attempt(async () => {
+      if (!api) return;
+      const opened = await api.restore_history(id);
+      if (opened) showOpened(opened, false);
+    });
   const restartApp = () =>
     attempt(async () => {
       if (!api) return;
@@ -824,7 +840,10 @@ export function App() {
         onSave={saveProject}
         onOpen={openProject}
         recent={recent}
+        history={history}
+        onMenuOpen={refreshMenus}
         onOpenRecent={openRecent}
+        onOpenHistory={openHistory}
         onOptions={() => setOptionsOpen(true)}
         trimming={silence !== null}
         canTrim={clips.length > 0 && job === null}
@@ -975,7 +994,7 @@ export function App() {
           Drop audio files to import them
         </div>
       )}
-      {recovery && <RecoveryDialog modified={recovery.modified} onRestore={restoreRecovery} onDiscard={discardRecovery} />}
+      {recovery && <RecoveryDialog entry={recovery} onRestore={restoreRecovery} onDiscard={discardRecovery} />}
       {missing && (
         <Relink missing={missing} busy={false} onLocate={locateMissing} onCancel={() => setMissing(null)} />
       )}

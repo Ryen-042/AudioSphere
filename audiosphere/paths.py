@@ -42,8 +42,15 @@ def gpu_dir() -> Path:
     return path
 
 
+def history_dir() -> Path:
+    """One automatic copy per editing session (see ``Api.autosave``)."""
+    path = data_dir() / "history"
+    path.mkdir(exist_ok=True)
+    return path
+
+
 def recovery_file() -> Path:
-    """The automatic copy of the project being edited (see ``Api.autosave``)."""
+    """The single automatic copy older versions kept (moved into the history)."""
     return data_dir() / "recovery.asproj"
 
 

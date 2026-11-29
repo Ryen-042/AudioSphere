@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -28,7 +29,7 @@ from audiosphere.engine.jobs import Jobs
 from audiosphere.engine.media import Source
 from audiosphere.engine.preview import PreviewServer
 from audiosphere.engine.project import Clip, parse_clips
-from audiosphere.paths import combined_dir, isolated_dir, recovery_file
+from audiosphere.paths import combined_dir, history_dir, isolated_dir, recovery_file
 
 PROJECT_VERSION = 1
 _MAX_PARTS = 100
@@ -55,6 +56,8 @@ _AUDIO_TYPES = (
     "All files (*.*)",
 )
 _MAX_RECENT = 8
+_MAX_HISTORY = 20  # automatic copies kept (the oldest go first)
+_HISTORY_ID = re.compile("^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 _PROJECT_TYPES = ("AudioSphere project (*.asproj)",)
 
 
@@ -84,6 +87,9 @@ class Api:
         self._origin: dict[str, str] = {}
         # seconds into the origin where an isolated *part* starts (else absent)
         self._offset: dict[str, float] = {}
+        # any file made by Isolate -> the file it was made from (voice and background)
+        self._parent: dict[str, str] = {}
+        self._session: str | None = None  # this session's automatic copy, once there is one
         self._preview = PreviewServer()
         # Library auditioning has its own server, so playing a file there can
         # never evict the stream the timeline is playing.
@@ -122,6 +128,7 @@ class Api:
             "sampleRate": source.info.sample_rate,
             "channels": source.info.channels,
             "origin": self._origin.get(source.id),
+            "madeFrom": self._parent.get(source.id),
             # seconds into that original where this file starts (isolated parts)
             "originOffset": self._offset.get(source.id, 0.0),
             # made by AudioSphere (isolation output), as opposed to imported
@@ -268,6 +275,7 @@ class Api:
             del self._names[source_id]
             self._origin.pop(source_id, None)
             self._offset.pop(source_id, None)
+            self._parent.pop(source_id, None)
 
     def preview_source(self, source_id: str) -> str:
         """URL that plays one whole audio file, so it can be auditioned from
@@ -487,6 +495,7 @@ class Api:
                                         f"{name} ({chosen.outputs[1]})")
             with self._lock:
                 self._origin[voice.id] = source_id
+                self._parent[voice.id] = self._parent[background.id] = source_id
             return {
                 "voice": self._info(voice),
                 "background": self._info(background),
@@ -548,6 +557,7 @@ class Api:
                     # original
                     base = self._origin.get(part.source)
                     self._origin[voice.id] = base or part.source
+                    self._parent[voice.id] = self._parent[background.id] = part.source
                     self._offset[voice.id] = (
                         self._offset.get(part.source, 0.0) +
                         part.start if base else part.start)
@@ -577,7 +587,7 @@ class Api:
         self._remember(path)
         return path
 
-    # ----- API: recovery -------------------------------------------------
+    # ----- API: automatic copies (history) -------------------------------
 
     def set_dirty(self, dirty: bool) -> None:
         """The UI says whether the timeline has unsaved edits (for the close and
@@ -585,33 +595,125 @@ class Api:
         self._dirty = bool(dirty)
 
     def autosave(self, clips: Any) -> None:
-        """Keeps an automatic copy of the timeline, replaced on every call."""
-        self._write_project(clips, str(recovery_file()))
+        """Keeps an automatic copy of the timeline. Every editing session has its
+        own, replaced on each call; earlier sessions' copies are never touched."""
+        if self._session is None:
+            self._session = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+        sources = self._sources_snapshot()
+        self._write_project(clips, str(self._history_file(self._session)),
+                            title=self._title(sources), clean=False)
+        for old in self._history_files()[_MAX_HISTORY:]:
+            old.unlink(missing_ok=True)
 
-    def recovery_info(self) -> dict[str, float] | None:
-        """When the automatic copy was written, if there is one to offer."""
+    def end_session(self) -> None:
+        """The timeline is saved, replaced or empty: this session's copy stays in
+        the history but is no longer offered at start-up. Edits after this begin
+        a new copy."""
+        session, self._session = self._session, None
+        if session is not None:
+            self._set_clean(self._history_file(session))
+
+    @staticmethod
+    def _history_file(history_id: str) -> Path:
+        if not isinstance(history_id, str) or _HISTORY_ID.match(history_id) is None:
+            raise ValueError("Unknown history entry.")
+        return history_dir() / f"{history_id}.asproj"
+
+    @staticmethod
+    def _history_files() -> list[Path]:
+        """The automatic copies, newest first."""
+        found = []
+        for path in history_dir().glob("*.asproj"):
+            try:
+                found.append((path.stat().st_mtime, path))
+            except OSError:
+                pass
+        return [p for _, p in sorted(found, key=lambda item: item[0], reverse=True)]
+
+    @staticmethod
+    def _set_clean(path: Path) -> None:
         try:
-            return {"modified": recovery_file().stat().st_mtime}
-        except OSError:
+            stat = path.stat()
+            document = json.loads(path.read_text(encoding="utf-8"))
+            document["clean"] = True
+            temporary = path.with_name(path.name + ".part")
+            temporary.write_text(json.dumps(document, indent=1), encoding="utf-8")
+            os.replace(temporary, path)
+            os.utime(path, (stat.st_atime, stat.st_mtime))  # "last edited" stays true
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def _migrate_old_copy() -> None:
+        """Older versions kept one ``recovery.asproj``: it becomes a history entry."""
+        old = recovery_file()
+        if old.is_file():
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(old.stat().st_mtime))
+            os.replace(old, history_dir() / f"{stamp}-{secrets.token_hex(3)}.asproj")
+
+    def history(self) -> list[dict[str, Any]]:
+        """The automatic copies, newest first: ``id``, ``title`` (the first file
+        imported), ``modified`` (seconds since 1970) and whether it is ``clean``
+        (saved or replaced, so not offered at start-up)."""
+        self._migrate_old_copy()
+        entries = []
+        for path in self._history_files():
+            try:
+                document = json.loads(path.read_text(encoding="utf-8"))
+                title = document.get("title")
+                entries.append({
+                    "id": path.stem,
+                    "title": title if isinstance(title, str) and title else "Untitled",
+                    "modified": path.stat().st_mtime,
+                    "clean": document.get("clean") is True,
+                })
+            except (OSError, ValueError, AttributeError):
+                continue
+        return entries
+
+    def recovery_info(self) -> dict[str, Any] | None:
+        """The newest copy that was left unsaved, to offer at start-up."""
+        return next((e for e in self.history() if not e["clean"]), None)
+
+    def restore_history(self, history_id: str) -> dict[str, Any] | None:
+        """Opens an automatic copy (same result as ``open_project``). The copy
+        stays in the history untouched; further edits go to a new one."""
+        path = self._history_file(history_id)
+        if not path.is_file():
+            raise ValueError("That automatic copy no longer exists.")
+        if not self._confirm_discard("Open this autosaved work?"):
             return None
+        opened = self._read_project(str(path))
+        if "sources" in opened:  # loaded (not waiting for missing files)
+            self._session = None
+            self._set_clean(path)
+        return opened
 
-    def restore_recovery(self) -> dict[str, Any]:
-        """Opens the automatic copy (same result as ``open_project``)."""
-        return self._read_project(str(recovery_file()))
+    def delete_history(self, history_id: str) -> None:
+        path = self._history_file(history_id)
+        path.unlink(missing_ok=True)
+        if self._session == history_id:
+            self._session = None
 
-    def discard_recovery(self) -> None:
-        recovery_file().unlink(missing_ok=True)
+    def _title(self, sources: dict[str, Source]) -> str:
+        """The file the work began with: the first imported one (else the first)."""
+        ordered = sorted(sources.values(), key=lambda s: int(s.id[1:]))
+        imported = [s for s in ordered if not self._info(s)["generated"]]
+        chosen = (imported or ordered or [None])[0]
+        return self._names[chosen.id] if chosen else "Untitled"
 
-    def _write_project(self, clips: Any, path: str) -> None:
+    def _write_project(self, clips: Any, path: str, **extra: Any) -> None:
         sources = self._sources_snapshot()
         parse_clips(clips, sources)
         document = {
+            **extra,
             "version": PROJECT_VERSION,
             "sources": [{
                 "id": s.id,
                 "path": s.path,
                 "name": self._names[s.id],
                 "origin": self._origin.get(s.id),
+                "madeFrom": self._parent.get(s.id) if self._parent.get(s.id) in sources else None,
                 "originOffset": self._offset.get(s.id, 0.0),
             } for s in sources.values()],
             "clips": clips,
@@ -652,11 +754,11 @@ class Api:
         return [p for p in found if isinstance(p, str) and os.path.isfile(p)] \
             if isinstance(found, list) else []
 
-    def recent_projects(self) -> list[dict[str, str]]:
+    def recent_projects(self) -> list[dict[str, Any]]:
         """The projects opened or saved last, newest first (files that are gone
         are left out). ``open_recent`` takes a position in this list."""
-        return [{"name": Path(p).stem, "folder": str(Path(p).parent)}
-                for p in self._recent_paths()]
+        return [{"name": Path(p).stem, "folder": str(Path(p).parent),
+                 "modified": os.path.getmtime(p)} for p in self._recent_paths()]
 
     def open_recent(self, index: int) -> dict[str, Any] | None:
         recent = self._recent_paths()
@@ -719,6 +821,7 @@ class Api:
         for entry in document["sources"]:
             file = moved.get(entry["id"], entry["path"])
             name, origin = entry.get("name"), entry.get("origin")
+            made_from = entry.get("madeFrom")
             offset = entry.get("originOffset")
             offset = float(offset) if isinstance(offset, (int, float)) and \
                 not isinstance(offset, bool) and offset >= 0 and \
@@ -734,7 +837,7 @@ class Api:
                 continue
             loaded.append((entry["id"], os.path.abspath(file), info, name,
                            origin if isinstance(origin, str) else None,
-                           offset))
+                           offset, made_from if isinstance(made_from, str) else None))
         if missing:
             self._pending = (document, moved)
             return {"missing": missing}
@@ -745,7 +848,10 @@ class Api:
         origins = {}
         highest = 0
         offsets = {}
-        for source_id, source_path, info, name, origin, offset in loaded:
+        parents = {}
+        for source_id, source_path, info, name, origin, offset, made_from in loaded:
+            if made_from is not None:
+                parents[source_id] = made_from
             highest = max(highest, int(source_id[1:]))  # ids are "s<number>"
             staged[source_id] = (Source(source_id, source_path, info),
                                  name or Path(source_path).name)
@@ -754,6 +860,7 @@ class Api:
                 offsets[source_id] = offset
         # An origin that points at a source the project no longer has is dropped.
         origins = {v: o for v, o in origins.items() if o in staged}
+        parents = {c: p for c, p in parents.items() if p in staged}
         clips = document.get("clips")
         parse_clips(clips, {i: s for i, (s, _) in staged.items()})
 
@@ -761,6 +868,7 @@ class Api:
             self._sources = {i: s for i, (s, _) in staged.items()}
             self._names = {i: n for i, (_, n) in staged.items()}
             self._origin = origins
+            self._parent = parents
             self._offset = {v: o for v, o in offsets.items() if v in origins}
             self._next_id = highest + 1
         return {

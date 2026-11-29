@@ -6,6 +6,12 @@ from audiosphere.engine import media
 from audiosphere.engine.media import Source
 
 
+@pytest.fixture(autouse=True)
+def isolated_data_folder(tmp_path_factory, monkeypatch):
+    """No test may touch the real per-user folder (settings, history, isolated files)."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path_factory.mktemp("appdata")))
+
+
 @pytest.fixture
 def make_source(tmp_path):
     """Writes a float WAV and returns a registered-style Source."""

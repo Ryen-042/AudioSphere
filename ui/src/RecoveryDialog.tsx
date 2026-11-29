@@ -1,14 +1,15 @@
 import { useEffect, useRef } from "react";
+import type { HistoryEntry } from "./api.ts";
+import { formatWhen } from "./format.ts";
 
 interface Props {
-  /** When the automatic copy was written, in seconds since 1970. */
-  modified: number;
+  entry: HistoryEntry;
   onRestore(): void;
   onDiscard(): void;
 }
 
 /** Offered at start-up when AudioSphere closed with edits that were never saved. */
-export function RecoveryDialog({ modified, onRestore, onDiscard }: Props) {
+export function RecoveryDialog({ entry, onRestore, onDiscard }: Props) {
   const first = useRef<HTMLButtonElement>(null);
   useEffect(() => first.current?.focus(), []);
   return (
@@ -16,13 +17,14 @@ export function RecoveryDialog({ modified, onRestore, onDiscard }: Props) {
       <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="recovery-title">
         <h2 id="recovery-title">Restore your unsaved work?</h2>
         <p>
-          AudioSphere closed with changes that were not saved in a project. An automatic copy from{" "}
-          <b>{new Date(modified * 1000).toLocaleString()}</b> was kept.
+          AudioSphere closed with changes that were not saved in a project: <b>{entry.title}</b>, last edited{" "}
+          <b>{formatWhen(entry.modified)}</b>.
         </p>
+        <p className="muted">Restoring keeps this copy in the history (Open menu), so nothing is overwritten.</p>
         <div className="dialog-actions">
           <span className="spacer" />
           <button type="button" className="btn" onClick={onDiscard}>
-            Discard it
+            Delete it
           </button>
           <button type="button" className="btn primary" ref={first} onClick={onRestore}>
             Restore

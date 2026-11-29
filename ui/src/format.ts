@@ -14,6 +14,10 @@ export function formatTime(seconds: number): string {
 }
 
 /** Whole-second duration like 1:05 or 1:02:03. */
+/** "Nov 29, 2026, 10:15 AM": when something was last edited (seconds since 1970). */
+export const formatWhen = (seconds: number): string =>
+  new Date(seconds * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+
 export function formatDuration(seconds: number): string {
   return formatTime(Math.round(seconds)).replace(/\.000$/, "");
 }
