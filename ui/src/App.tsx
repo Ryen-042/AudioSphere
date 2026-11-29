@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { errorMessage, getApi } from "./api.ts";
 import type { Api, HistoryEntry, Prefs } from "./api.ts";
 import { clipsInRange, mergeRun, runOf, timelineDuration } from "./edit.ts";
@@ -21,6 +21,8 @@ import { LAYER_COLORS, defaultOffset, layerAxis, nextLayerColor } from "./wavefo
 import { IsolateDialog } from "./IsolateDialog.tsx";
 import { ModelsDialog } from "./ModelsDialog.tsx";
 import { OptionsDialog } from "./OptionsDialog.tsx";
+import { actionFor, bindings, comboOf, showCombo } from "./shortcuts.ts";
+import type { ShortcutId } from "./shortcuts.ts";
 import { SilenceBar, DEFAULT_SILENCE, type SilenceSettings } from "./SilenceBar.tsx";
 import { applyPlan, autoThresholdDb, fromResultTime, planTrim, toResultTime } from "./silence.ts";
 import { SplitDialog } from "./SplitDialog.tsx";
@@ -96,7 +98,19 @@ export function App() {
   const [prefs, setPrefs] = useState<Prefs>({
     autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null,
     exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null, exportDetails: true,
+    theme: "system", isolateMethod: "", silenceMin: 0.4, silenceKeep: 0.15, shortcuts: {},
   });
+  // the colours: the person's choice, or what the system uses now
+  useLayoutEffect(() => {
+    const system = window.matchMedia("(prefers-color-scheme: light)");
+    const apply = () => {
+      document.documentElement.dataset.theme = prefs.theme === "system" ? (system.matches ? "light" : "dark") : prefs.theme;
+    };
+    apply();
+    system.addEventListener("change", apply);
+    return () => system.removeEventListener("change", apply);
+  }, [prefs.theme]);
+  const keys = useMemo(() => bindings(prefs.shortcuts), [prefs.shortcuts]);
   // sizes while a divider is being dragged (saved when it is let go)
   const [liveWidth, setLiveWidth] = useState<number | null>(null);
   const [liveTrack, setLiveTrack] = useState<number | null>(null);
@@ -386,14 +400,8 @@ export function App() {
 
   const methodNamed = (methodId: string) => methods.find((m) => m.id === methodId);
 
-  // Remembers the last choice, so the dialog opens on what the person used before.
-  const lastMethod = () => {
-    try {
-      return localStorage.getItem("isolateMethod") ?? "";
-    } catch {
-      return "";
-    }
-  };
+  // The dialog opens on the method used last (kept in the saved settings).
+  const lastMethod = () => prefs.isolateMethod;
   // Read the list again: a model may have been copied into the models folder.
   const refreshMethods = () => {
     api?.isolation_methods().then(setMethods).catch(() => {});
@@ -444,11 +452,7 @@ export function App() {
       target,
       seconds,
       run: (methodId) => {
-        try {
-          localStorage.setItem("isolateMethod", methodId);
-        } catch {
-          /* a preference only */
-        }
+        updatePrefs({ isolateMethod: methodId });
         setChoosing(null);
         run(methodId);
       },
@@ -883,42 +887,29 @@ export function App() {
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
 
+  const keysRef = useRef(keys);
+  keysRef.current = keys;
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const typing = target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement;
       const a = actionsRef.current;
-      const mod = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
-      if (key === "escape") return a.clear();
-      // Q slower, E faster (also while a drop-down has the focus, where they would only jump to an item)
-      if ((key === "q" || key === "e") && !mod && !e.altKey && !(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
-        e.preventDefault();
-        return a.faster(key === "e");
-      }
-      if (typing) return;
-      if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        // A focused button would also "click" on Space release: drop its focus.
-        if (target instanceof HTMLButtonElement) target.blur();
-        return a.space();
-      }
-      if (mod && key === "z") return void (e.preventDefault(), e.shiftKey ? a.redo() : a.undo());
-      if (mod && key === "y") return void (e.preventDefault(), a.redo());
-      if (mod && key === "s") return void (e.preventDefault(), a.save());
-      if (mod && key === "o") return void (e.preventDefault(), a.open());
-      if (mod && key === "b") return void (e.preventDefault(), a.toggleLibrary());
-      if (mod && key === "c") return void (e.preventDefault(), a.copy());
-      if (mod && key === "x") return void (e.preventDefault(), a.cut());
-      if (mod && key === "v") return void (e.preventDefault(), a.paste());
-      if (mod || e.shiftKey) return;
-      if (e.altKey && (key === "arrowleft" || key === "arrowright")) {
-        e.preventDefault();
-        return a.nudge(key === "arrowleft" ? -1 : 1);
-      }
-      if (e.altKey) return;
-      if (key === "s") return a.split();
-      if (key === "delete" || key === "backspace") return void (e.preventDefault(), a.remove());
+      if (e.key === "Escape") return a.clear();
+      const combo = comboOf(e);
+      const id = combo === null ? null : actionFor(keysRef.current, combo);
+      if (id === null) return;
+      // in a text box the keys are for typing; in a drop-down only the speed keys still work
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
+      if (target instanceof HTMLSelectElement && id !== "slower" && id !== "faster") return;
+      e.preventDefault();
+      // A focused button would also "click" on Space release: drop its focus.
+      if (id === "play" && target instanceof HTMLButtonElement) target.blur();
+      const run: Record<ShortcutId, () => void> = {
+        play: a.space, slower: () => a.faster(false), faster: () => a.faster(true), split: a.split, remove: a.remove,
+        copy: a.copy, cut: a.cut, paste: a.paste, undo: a.undo, redo: a.redo, save: a.save, open: a.open,
+        toggleLibrary: a.toggleLibrary, nudgeLeft: () => a.nudge(-1), nudgeRight: () => a.nudge(1),
+      };
+      run[id]();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1012,9 +1003,10 @@ export function App() {
         libraryHidden={prefs.libraryHidden}
         onToggleLibrary={toggleLibrary}
         onOptions={() => setOptionsOpen(true)}
+        splitKey={showCombo(keys.split)}
         trimming={silence !== null}
         canTrim={clips.length > 0}
-        onTrim={() => setSilence((open) => (open ? null : DEFAULT_SILENCE))}
+        onTrim={() => setSilence((open) => (open ? null : { ...DEFAULT_SILENCE, minSilence: prefs.silenceMin, keep: prefs.silenceKeep }))}
       />
       <Library
         hidden={prefs.libraryHidden}
@@ -1122,9 +1114,10 @@ export function App() {
           />
         )}
         <p className="hint muted">
-          Click the ruler to place the playhead · <kbd>Space</kbd> play · <kbd>Q</kbd>/<kbd>E</kbd> slower/faster · <kbd>S</kbd> split · <kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>X</kbd>/<kbd>V</kbd> copy, cut, paste ·{" "}
-          <kbd>Del</kbd> delete ·{" "}
-          <kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> or drag to reorder · <kbd>Ctrl</kbd>+wheel zoom
+          Click the ruler to place the playhead · <kbd>{showCombo(keys.play)}</kbd> play · <kbd>{showCombo(keys.slower)}</kbd>/<kbd>{showCombo(keys.faster)}</kbd>{" "}
+          slower/faster · <kbd>{showCombo(keys.split)}</kbd> split · <kbd>{showCombo(keys.copy)}</kbd>/<kbd>{showCombo(keys.cut)}</kbd>/<kbd>{showCombo(keys.paste)}</kbd>{" "}
+          copy, cut, paste · <kbd>{showCombo(keys.remove)}</kbd> delete · <kbd>{showCombo(keys.nudgeLeft)}</kbd>/<kbd>{showCombo(keys.nudgeRight)}</kbd> or drag to reorder ·{" "}
+          <kbd>Ctrl</kbd>+wheel zoom
         </p>
       </main>
       <footer className="status">
@@ -1156,6 +1149,11 @@ export function App() {
           onRestart={restartApp}
           prefs={prefs}
           onPrefs={updatePrefs}
+          exportSettings={exportSettings}
+          onExportSettings={(next) => {
+            setExportSettings(next);
+            updatePrefs(prefsFromSettings(next));
+          }}
           onCancelJob={() => downloadTask && cancelTask(downloadTask.id)}
           onClose={() => setOptionsOpen(false)}
         />

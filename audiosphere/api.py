@@ -25,7 +25,7 @@ import webview
 
 from dataclasses import replace
 
-from audiosphere import gpu, prefs
+from audiosphere import gpu, paths, prefs
 from audiosphere.engine import benchmark, custom, isolate, media, methods, presets, render, separate, tags
 from audiosphere.engine.jobs import Jobs
 from audiosphere.engine.media import Source
@@ -713,6 +713,13 @@ class Api:
     def models_folder(self) -> str:
         """The folder to copy extra isolation models into."""
         return str(self._models_dir)
+
+    def data_folder(self) -> str:
+        """The folder holding the history, settings and downloaded files."""
+        return str(paths.data_dir())
+
+    def open_data_folder(self) -> None:
+        os.startfile(paths.data_dir())  # type: ignore[attr-defined]  # Windows only
 
     def open_models_folder(self) -> None:
         os.startfile(self._models_dir)  # type: ignore[attr-defined]  # Windows only

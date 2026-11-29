@@ -28,6 +28,14 @@ export interface Prefs {
   exportMono: boolean;
   exportDetails: boolean;
   exportBitrate: string | null;
+  theme: "system" | "dark" | "light";
+  /** The isolation method the Isolate dialog opens on ("" = none yet). */
+  isolateMethod: string;
+  /** The silence trimmer's starting values, in seconds. */
+  silenceMin: number;
+  silenceKeep: number;
+  /** Shortcut keys the person changed (action -> "Ctrl+K"); the rest keep their defaults. */
+  shortcuts: Record<string, string>;
 }
 
 export interface Api {
@@ -100,6 +108,8 @@ export interface Api {
   /** The folder to copy extra isolation models into. */
   models_folder(): Promise<string>;
   open_models_folder(): Promise<void>;
+  data_folder(): Promise<string>;
+  open_data_folder(): Promise<void>;
   /** Tests a custom model on a library file; the job result is BenchmarkResult. */
   benchmark_model(sourceId: string, method: string): Promise<string>;
   /** Text to paste into an AI chat so it writes the model's description. */

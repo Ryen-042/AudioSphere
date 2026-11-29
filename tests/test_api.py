@@ -804,9 +804,14 @@ def test_preferences_have_defaults_and_refuse_bad_values(api):
     assert api.get_prefs() == {"autosave": True, "historyLimit": 20, "libraryWidth": 320,
                                "libraryHidden": False, "trackHeight": None, "exportFormat": "wav",
                                "exportSpeed": 1.0, "exportLoudness": None, "exportMono": False, "exportDetails": True,
-                               "exportBitrate": None, "exportPreset": "custom"}
+                               "exportBitrate": None, "exportPreset": "custom",
+                               "theme": "system", "isolateMethod": "", "silenceMin": 0.4, "silenceKeep": 0.15, "shortcuts": {}}
     assert api.set_prefs({"exportFormat": "mp3", "exportLoudness": -16, "exportBitrate": "64k"})["exportFormat"] == "mp3"
     for bad in ({"exportFormat": "aiff"}, {"exportLoudness": 5}, {"exportBitrate": "1k"}, {"exportSpeed": 9}, {"exportPreset": "x"}):
+        with pytest.raises(ValueError):
+            api.set_prefs(bad)
+    assert api.set_prefs({"shortcuts": {"split": "Ctrl+K"}, "theme": "light"})["shortcuts"] == {"split": "Ctrl+K"}
+    for bad in ({"theme": "pink"}, {"shortcuts": {"bad key": "S"}}, {"shortcuts": {"split": 5}}, {"silenceMin": 0}, {"isolateMethod": 3}):
         with pytest.raises(ValueError):
             api.set_prefs(bad)
     assert api.set_prefs({"libraryWidth": 400, "trackHeight": 250})["libraryWidth"] == 400

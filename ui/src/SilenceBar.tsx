@@ -11,8 +11,8 @@ export interface SilenceSettings {
 
 export const DEFAULT_SILENCE: SilenceSettings = { thresholdDb: null, minSilence: 0.4, keep: 0.15, hear: true };
 
-const MIN_OPTIONS = [0.2, 0.3, 0.4, 0.6, 0.8, 1, 1.5];
-const KEEP_OPTIONS = [0, 0.1, 0.15, 0.2, 0.3, 0.5];
+export const MIN_OPTIONS = [0.2, 0.3, 0.4, 0.6, 0.8, 1, 1.5];
+export const KEEP_OPTIONS = [0, 0.1, 0.15, 0.2, 0.3, 0.5];
 
 interface Props {
   settings: SilenceSettings;

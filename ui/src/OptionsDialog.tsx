@@ -2,7 +2,11 @@ import { useCallback, useEffect, useState } from "react";
 import { errorMessage, type Api } from "./api.ts";
 import { JobBar } from "./JobBar.tsx";
 import type { Prefs } from "./api.ts";
-import type { GpuStatus, JobState } from "./types.ts";
+import { BITRATES, LOUDNESS_CHOICES, edited, isLossy } from "./exportSettings.ts";
+import { KEEP_OPTIONS, MIN_OPTIONS } from "./SilenceBar.tsx";
+import { ShortcutsEditor } from "./ShortcutsEditor.tsx";
+import { FORMATS } from "./types.ts";
+import type { ExportSettings, Format, GpuStatus, JobState } from "./types.ts";
 
 interface Props {
   api: Api;
@@ -12,17 +16,26 @@ interface Props {
   onRestart(): void;
   prefs: Prefs;
   onPrefs(changes: Partial<Prefs>): void;
+  /** What the export dialog starts with, and a way to change it. */
+  exportSettings: ExportSettings;
+  onExportSettings(settings: ExportSettings): void;
   onCancelJob(): void;
   onClose(): void;
 }
 
 const gb = (mb: number) => `${(mb / 1000).toFixed(1)} GB`;
 
-/** The app's settings. For now: the optional GPU components. */
-export function OptionsDialog({ api, job, onInstall, onRestart, prefs, onPrefs, onCancelJob, onClose }: Props) {
+/** The app's settings: look, defaults, shortcut keys, folders, work history and the optional GPU components. */
+export function OptionsDialog({ api, job, onInstall, onRestart, prefs, onPrefs, exportSettings, onExportSettings, onCancelJob, onClose }: Props) {
   const [clearing, setClearing] = useState(false);
   const [gpu, setGpu] = useState<GpuStatus | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [folders, setFolders] = useState<{ data: string; models: string } | null>(null);
+  useEffect(() => {
+    Promise.all([api.data_folder(), api.models_folder()]).then(([data, models]) => setFolders({ data, models })).catch(() => {});
+  }, [api]);
+  const x = exportSettings;
+  const loudnessValue = x.loudness === null ? "off" : LOUDNESS_CHOICES.some((c) => c.value === x.loudness) ? String(x.loudness) : "custom";
   const downloading = job?.kind === "download";
 
   const refresh = useCallback(() => {
@@ -50,6 +63,110 @@ export function OptionsDialog({ api, job, onInstall, onRestart, prefs, onPrefs, 
     <div className="scrim">
       <div className="dialog wide" role="dialog" aria-modal="true" aria-labelledby="options-title">
         <h2 id="options-title">Options</h2>
+        <h3>Appearance</h3>
+        <label>
+          Colours{" "}
+          <select value={prefs.theme} onChange={(e) => onPrefs({ theme: e.target.value as Prefs["theme"] })}>
+            <option value="system">Like Windows</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </label>
+
+        <h3>Starting values</h3>
+        <p className="muted">What the export dialog and the silence trimmer start with. Your last export choices are also kept here.</p>
+        <div className="export-grid">
+          <label>
+            Export format
+            <select value={x.format} onChange={(e) => onExportSettings(edited(x, { format: e.target.value as Format }))}>
+              {FORMATS.map((f) => (
+                <option key={f} value={f}>
+                  {f.toUpperCase()}
+                </option>
+              ))}
+            </select>
+          </label>
+          {isLossy(x.format) && (
+            <label>
+              Quality
+              <select value={x.bitrate ?? ""} onChange={(e) => onExportSettings(edited(x, { bitrate: e.target.value === "" ? null : e.target.value }))}>
+                <option value="">Default</option>
+                {BITRATES.map((b) => (
+                  <option key={b} value={b}>
+                    {b.replace("k", " kbps")}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label>
+            Export loudness
+            <select
+              value={loudnessValue}
+              onChange={(e) => {
+                const v = e.target.value;
+                onExportSettings(edited(x, { loudness: v === "off" ? null : v === "custom" ? (x.loudness ?? -16) : Number(v) }));
+              }}
+            >
+              <option value="off">Leave as it is</option>
+              {LOUDNESS_CHOICES.map((c) => (
+                <option key={c.value} value={c.value}>
+                  {c.label}
+                </option>
+              ))}
+              {loudnessValue === "custom" && <option value="custom">{x.loudness} LUFS (set in the export dialog)</option>}
+            </select>
+          </label>
+          <label>
+            Silence trimmer: cut pauses of at least
+            <select value={prefs.silenceMin} onChange={(e) => onPrefs({ silenceMin: Number(e.target.value) })}>
+              {MIN_OPTIONS.map((v) => (
+                <option key={v} value={v}>
+                  {v} s
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Silence trimmer: leave in each pause
+            <select value={prefs.silenceKeep} onChange={(e) => onPrefs({ silenceKeep: Number(e.target.value) })}>
+              {KEEP_OPTIONS.map((v) => (
+                <option key={v} value={v}>
+                  {v === 0 ? "nothing" : `${v} s`}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="row">
+          <label className="check">
+            <input type="checkbox" checked={x.mono} onChange={(e) => onExportSettings(edited(x, { mono: e.target.checked }))} /> Export as mono
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={x.details} onChange={(e) => onExportSettings({ ...x, details: e.target.checked })} /> Write title,
+            artist and cover into exports
+          </label>
+        </div>
+
+        <h3>Keyboard shortcuts</h3>
+        <ShortcutsEditor saved={prefs.shortcuts} onChange={(shortcuts) => onPrefs({ shortcuts })} />
+
+        <h3>Folders</h3>
+        <div className="row">
+          <span className="muted">Your data (history, settings, downloads): </span>
+          <code>{folders?.data}</code>
+          <button type="button" className="btn small" onClick={() => void api.open_data_folder().catch((e) => setMessage(errorMessage(e)))}>
+            Open
+          </button>
+        </div>
+        <div className="row">
+          <span className="muted">Extra isolation models: </span>
+          <code>{folders?.models}</code>
+          <button type="button" className="btn small" onClick={() => void api.open_models_folder().catch((e) => setMessage(errorMessage(e)))}>
+            Open
+          </button>
+        </div>
+
         <h3>Work history</h3>
         <p className="muted">
           Your work is kept automatically, one entry per project, so closing the app or a crash never loses it. Entries

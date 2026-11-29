@@ -46,6 +46,7 @@ const gpuState = (): GpuStatus => ({
 const prefs: Prefs = {
   autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null,
   exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null, exportDetails: true,
+  theme: "system", isolateMethod: "", silenceMin: 0.4, silenceKeep: 0.15, shortcuts: {},
 };
 const details: Metadata = {
   fields: { title: "Episode 12", artist: "The Host", album: "Season 2", albumArtist: "", year: "2026", track: "3", genre: "Speech", comment: "" },
@@ -260,6 +261,8 @@ export const mockApi: Api = {
 
   models_folder: () => delay("C:\\AudioSphere\\models\\separation"),
   open_models_folder: () => delay(undefined),
+  data_folder: () => delay("C:\Users\you\AppData\Local\AudioSphere"),
+  open_data_folder: () => delay(undefined),
 
   benchmark_model(_sourceId, method) {
     const id = `j${nextJob++}`;

@@ -74,6 +74,8 @@ interface Props {
   libraryHidden: boolean;
   onToggleLibrary(): void;
   onOptions(): void;
+  /** The keys that split, as shown. */
+  splitKey: string;
   /** The silence trimmer is open (its panel shows above the timeline). */
   trimming: boolean;
   canTrim: boolean;
@@ -243,7 +245,7 @@ function OpenButton(p: {
 }
 
 /** Split at the playhead, with a menu for the other ways to split. */
-function SplitButton(p: { disabled: boolean; onSplit(): void; onSplitAt(): void }) {
+function SplitButton(p: { disabled: boolean; splitKey: string; onSplit(): void; onSplitAt(): void }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -295,7 +297,7 @@ function SplitButton(p: { disabled: boolean; onSplit(): void; onSplitAt(): void 
               p.onSplit();
             }}
           >
-            Split at playhead <kbd>S</kbd>
+            Split at playhead <kbd>{p.splitKey}</kbd>
           </button>
           <button
             type="button"
@@ -355,7 +357,7 @@ export function Toolbar(p: Props) {
         <IconButton icon="redo" label="Redo" shortcut="Ctrl+Y" disabled={!p.canRedo} onClick={p.onRedo} />
       </div>
       <div className="group">
-        <SplitButton disabled={!p.canSplit} onSplit={p.onSplit} onSplitAt={p.onSplitAt} />
+        <SplitButton disabled={!p.canSplit} splitKey={p.splitKey} onSplit={p.onSplit} onSplitAt={p.onSplitAt} />
         <IconButton icon="trash" label="Delete the selected part" shortcut="Del" disabled={!p.hasSelection} onClick={p.onDelete} text="Delete" />
         <IconButton
           icon="wave"

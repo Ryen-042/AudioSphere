@@ -1,3 +1,4 @@
+import { actionFor, bindings, changes, comboOf, problem, showCombo } from "./shortcuts.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -585,4 +586,26 @@ test("estimateBytes: a chosen bitrate sets the size of a lossy file and means no
   assert.equal(estimateBytes("mp3", 80, 44100, 2, "64k"), 640_000);
   assert.equal(estimateBytes("flac", 80, 44100, 2, "64k"), estimateBytes("flac", 80, 44100, 2));
   assert.equal(estimateBytes("mp3", 80, 44100, 1), estimateBytes("mp3", 80, 44100, 2)); // lossy VBR estimate ignores channels
+});
+
+test("shortcuts: combinations, conflicts and what is saved", () => {
+  const press = (key: string, extra: object = {}) => comboOf({ key, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...extra });
+  assert.equal(press("s"), "S");
+  assert.equal(press(" "), "Space");
+  assert.equal(press("z", { ctrlKey: true, shiftKey: true }), "Ctrl+Shift+Z");
+  assert.equal(press("Shift", { shiftKey: true }), null); // a modifier alone is not a shortcut
+  assert.equal(showCombo("Alt+ArrowLeft"), "Alt+←");
+
+  const keys = bindings({ split: "K", nope: "X" });
+  assert.equal(keys.split, "K");
+  assert.equal(keys.undo, "Ctrl+Z");
+  assert.deepEqual(changes(keys), { split: "K" }); // only differences are saved
+  assert.equal(actionFor(keys, "K"), "split");
+  assert.equal(actionFor(keys, "S"), null); // the old key no longer splits
+  assert.equal(actionFor(keys, "Backspace"), "remove");
+  assert.equal(actionFor(keys, "Ctrl+Shift+Z"), "redo");
+
+  assert.match(problem(keys, "copy", "Ctrl+X") ?? "", /Cut/);
+  assert.equal(problem(keys, "copy", "Ctrl+C"), null);
+  assert.ok(problem(keys, "copy", "Escape"));
 });

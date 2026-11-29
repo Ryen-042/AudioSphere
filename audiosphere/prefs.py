@@ -8,6 +8,7 @@ damaged file or a bad request never gets a wrong value into the app.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 
 from audiosphere import paths
@@ -53,6 +54,17 @@ def _one_of(choices: tuple[str, ...], nullable: bool = False) -> Callable[[Any],
     return lambda value: (nullable and value is None) or (isinstance(value, str) and value in choices)
 
 
+def _text(limit: int) -> Callable[[Any], bool]:
+    return lambda value: isinstance(value, str) and len(value) <= limit
+
+
+def _keys(value: Any) -> bool:
+    """Shortcut keys the person changed: action name -> key combination ("Ctrl+Shift+Z")."""
+    return (isinstance(value, dict) and len(value) <= 40
+            and all(isinstance(k, str) and re.fullmatch(r"[A-Za-z]{1,24}", k)
+                    and isinstance(v, str) and 0 < len(v) <= 40 for k, v in value.items()))
+
+
 # name -> (default, check)
 PREFS: dict[str, tuple[Any, Callable[[Any], bool]]] = {
     "autosave": (True, _flag),                    # keep autosaved projects (the history)
@@ -67,6 +79,11 @@ PREFS: dict[str, tuple[Any, Callable[[Any], bool]]] = {
     "exportMono": (False, _flag),
     "exportDetails": (True, _flag),  # write the title, cover and so on into the file
     "exportBitrate": (None, _one_of(("64k", "96k", "128k", "192k", "256k", "320k"), True)),
+    "theme": ("system", _one_of(("system", "dark", "light"))),
+    "isolateMethod": ("", _text(120)),  # the method the Isolate dialog opens on
+    "silenceMin": (0.4, _number(0.1, 5.0)),   # seconds of quiet the silence trimmer treats as a pause
+    "silenceKeep": (0.15, _number(0.0, 2.0)),  # seconds of quiet it leaves at each cut
+    "shortcuts": ({}, _keys),
     "exportPreset": ("custom", _one_of(("custom", "podcast", "voice", "streaming", "archive"))),
 }
 
