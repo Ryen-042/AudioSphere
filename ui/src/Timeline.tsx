@@ -25,6 +25,8 @@ interface Props {
   onZoomTo(pxPerSec: number): void;
   onSeek(t: number): void;
   onSelect(id: string, toggle: boolean): void;
+  /** Opens the rename dialog for a clip. */
+  onRename(id: string): void;
   onClearSelection(): void;
   onMove(id: string, toIndex: number): void;
   /** A part of the timeline was highlighted by dragging on the waveform. */
@@ -425,7 +427,7 @@ export function Timeline(p: Props) {
                 title={p.processing?.has(clip.id) ? "Being processed: a task replaces it when it finishes" : undefined}
                 style={{ left: starts[i]! * pps, width }}
                 aria-pressed={isSelected}
-                aria-label={`${source?.name ?? "Clip"}, ${formatTime(clipDuration(clip))}${
+                aria-label={`${clip.name ?? source?.name ?? "Clip"}, ${formatTime(clipDuration(clip))}${
                   clip.gainDb ? `, ${clip.gainDb > 0 ? "+" : ""}${clip.gainDb} dB` : ""
                 }${source?.origin && clip.wet < 1 ? `, ${Math.round(clip.wet * 100)}% voice` : ""}`}
                 onClick={(e: MouseEvent) => {
@@ -433,6 +435,7 @@ export function Timeline(p: Props) {
                   p.onSeek(timeAt(e.clientX));
                 }}
                 onKeyDown={(e) => onClipKey(e, clip)}
+                onDoubleClick={() => p.onRename(clip.id)}
               />
               {width > 24 && (
                 <div
@@ -445,6 +448,7 @@ export function Timeline(p: Props) {
                     p.onSelect(clip.id, e.ctrlKey || e.metaKey || e.shiftKey);
                     p.onSeek(timeAt(e.clientX));
                   }}
+                  onDoubleClick={() => p.onRename(clip.id)}
                   onDragStart={(e) => {
                     dragId.current = clip.id;
                     e.dataTransfer.effectAllowed = "move";
@@ -457,7 +461,7 @@ export function Timeline(p: Props) {
                 >
                   {width > 56 && (
                     <span className="clip-label">
-                      {source?.name ?? ""}
+                      {clip.name ?? source?.name ?? ""}
                       {source?.origin && clip.wet < 1 && <em>{Math.round(clip.wet * 100)}% voice</em>}
                       {clip.gainDb !== 0 && (
                         <em>

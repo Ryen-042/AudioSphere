@@ -1129,3 +1129,12 @@ def test_a_picture_can_be_chosen_without_changing_anything_yet(api, tmp_path):
     assert api.choose_picture().startswith("data:image/jpeg;base64,") and api.get_metadata()["cover"] is None
     api._attach(Dialogs(None))
     assert api.choose_picture() is None
+
+
+def test_clip_names_are_checked(api, imported):
+    from audiosphere.engine.project import parse_clips
+    sources = api._sources_snapshot()
+    assert parse_clips([full_clip(imported, name="Intro")], sources)
+    for bad in (5, "x" * 121):
+        with pytest.raises(ValueError):
+            parse_clips([full_clip(imported, name=bad)], sources)

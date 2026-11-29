@@ -8,6 +8,7 @@ const PATHS = {
   redo: "M15 14l5-5-5-5 M20 9H10a6 6 0 0 0 0 12h3",
   zoomIn: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M21 21l-5-5 M8 11h6 M11 8v6",
   zoomOut: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M21 21l-5-5 M8 11h6",
+  loop: "M17 2l4 4-4 4 M3 11V9a3 3 0 0 1 3-3h15 M7 22l-4-4 4-4 M21 13v2a3 3 0 0 1-3 3H3",
   fit: "M4 9V4h5 M20 9V4h-5 M4 15v5h5 M20 15v5h-5",
   export: "M12 15V3 M7 8l5-5 5 5 M5 21h14",
   save: "M5 3h11l3 3v15H5z M8 3v6h7V3 M8 21v-7h8v7",

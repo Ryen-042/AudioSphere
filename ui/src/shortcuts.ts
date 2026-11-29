@@ -4,6 +4,8 @@ export const SHORTCUTS = [
   { id: "play", label: "Play / pause", key: "Space" },
   { id: "slower", label: "Slower playback", key: "Q" },
   { id: "faster", label: "Faster playback", key: "E" },
+  { id: "loop", label: "Repeat playback (loop)", key: "L" },
+  { id: "rename", label: "Rename the selected clip", key: "F2" },
   { id: "split", label: "Split at the playhead", key: "S" },
   { id: "remove", label: "Delete the selection", key: "Delete" },
   { id: "copy", label: "Copy", key: "Ctrl+C" },

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { errorMessage, getApi } from "./api.ts";
 import type { Api, HistoryEntry, Prefs } from "./api.ts";
-import { clipsInRange, mergeRun, runOf, timelineDuration } from "./edit.ts";
+import { clipDuration, clipStarts, clipsInRange, mergeRun, runOf, timelineDuration } from "./edit.ts";
 import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import { TasksBar } from "./TasksBar.tsx";
@@ -21,6 +21,7 @@ import { LAYER_COLORS, defaultOffset, layerAxis, nextLayerColor } from "./wavefo
 import { IsolateDialog } from "./IsolateDialog.tsx";
 import { ModelsDialog } from "./ModelsDialog.tsx";
 import { OptionsDialog } from "./OptionsDialog.tsx";
+import { RenameDialog } from "./RenameDialog.tsx";
 import { watchDialogs } from "./modalFocus.ts";
 import { actionFor, bindings, comboOf, showCombo } from "./shortcuts.ts";
 import type { ShortcutId } from "./shortcuts.ts";
@@ -63,8 +64,8 @@ const NO_METADATA: Metadata = {
 };
 
 const toDto = (clips: Clip[]): ClipDto[] =>
-  clips.map(({ source, start, end, gainDb, wet, fadeIn, fadeOut }) => ({
-    source, start, end, gainDb, wet, ...(fadeIn ? { fadeIn } : {}), ...(fadeOut ? { fadeOut } : {}),
+  clips.map(({ source, start, end, gainDb, wet, fadeIn, fadeOut, name }) => ({
+    source, start, end, gainDb, wet, ...(fadeIn ? { fadeIn } : {}), ...(fadeOut ? { fadeOut } : {}), ...(name ? { name } : {}),
   }));
 
 const clampPps = (value: number) => Math.min(MAX_PPS, Math.max(MIN_PPS, value));
@@ -83,6 +84,7 @@ export function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
   // Files a project being opened could not find (it loads once all are located).
   const [splitDialog, setSplitDialog] = useState(false);
+  const [renaming, setRenaming] = useState<string | null>(null); // a clip whose name is being changed
   // The library file whose waveform is shown below the timeline.
   const [views, setViews] = useState<{ id: string; color: number }[]>([]);
   const [layout, setLayout] = useState<Layout>("overlay");
@@ -188,12 +190,29 @@ export function App() {
     return ids;
   }, [tasks, clips]);
 
+  // Repeat: the highlighted part, else the selected clips, else everything
+  const [looping, setLooping] = useState(false);
+  const loopRegion = useMemo(() => {
+    if (!looping) return null;
+    const all = timelineDuration(clips);
+    let region = { start: 0, end: all };
+    if (state.range) region = state.range;
+    else if (state.selected.length > 0) {
+      const at = clipStarts(clips);
+      const picked = clips.map((c, i) => ({ from: at[i]!, to: at[i]! + clipDuration(c), id: c.id })).filter((c) => state.selected.includes(c.id));
+      if (picked.length > 0) region = { start: Math.min(...picked.map((c) => c.from)), end: Math.max(...picked.map((c) => c.to)) };
+    }
+    if (region.end - region.start < 0.05) return null;
+    return hearing ? { start: toResultTime(region.start, cuts), end: toResultTime(region.end, cuts) } : region;
+  }, [looping, clips, state.range, state.selected, hearing, cuts]);
+
   const player = usePlayer({
     api,
     clips: previewDtos,
     mode,
     speed,
     duration: hearing && trim ? trim.plan.total - trim.plan.removed : timelineDuration(clips),
+    loop: loopRegion,
     onTime: (t) => dispatch({ type: "seek", t: hearing ? fromResultTime(t, cuts) : t }),
     onError: (message) => notify("error", message),
   });
@@ -878,6 +897,12 @@ export function App() {
     faster: (up: boolean) => setSpeed((s) => stepSpeed(s, up ? 1 : -1)),
     // Space plays whatever the person is working with: the synced waveforms, else the timeline
     toggleLibrary,
+    loop: () => setLooping((on) => !on),
+    rename: () => {
+      const [only] = stateRef.current.selected;
+      if (only && stateRef.current.selected.length === 1) setRenaming(only);
+      else notify("info", "Select one clip to rename it.");
+    },
     space: () => (syncOn ? playSynced() : actionsRef.current.play()),
     play: () => {
       audition.stop();
@@ -909,7 +934,7 @@ export function App() {
       const run: Record<ShortcutId, () => void> = {
         play: a.space, slower: () => a.faster(false), faster: () => a.faster(true), split: a.split, remove: a.remove,
         copy: a.copy, cut: a.cut, paste: a.paste, undo: a.undo, redo: a.redo, save: a.save, open: a.open,
-        toggleLibrary: a.toggleLibrary, nudgeLeft: () => a.nudge(-1), nudgeRight: () => a.nudge(1),
+        toggleLibrary: a.toggleLibrary, loop: a.loop, rename: a.rename, nudgeLeft: () => a.nudge(-1), nudgeRight: () => a.nudge(1),
       };
       run[id]();
     };
@@ -1006,6 +1031,9 @@ export function App() {
         onToggleLibrary={toggleLibrary}
         onOptions={() => setOptionsOpen(true)}
         splitKey={showCombo(keys.split)}
+        looping={looping}
+        onLoop={() => setLooping((on) => !on)}
+        loopKey={showCombo(keys.loop)}
         trimming={silence !== null}
         canTrim={clips.length > 0}
         onTrim={() => setSilence((open) => (open ? null : { ...DEFAULT_SILENCE, minSilence: prefs.silenceMin, keep: prefs.silenceKeep }))}
@@ -1073,6 +1101,7 @@ export function App() {
             player.seek(hearing ? toResultTime(t, cuts) : t);
           }}
           onSelect={(id, toggle) => dispatch({ type: "select", id, toggle })}
+          onRename={setRenaming}
           onClearSelection={() => dispatch({ type: "clearSelection" })}
           onTrim={(id, edge, value) => dispatch({ type: "trim", id, edge, value })}
           onFade={(id, edge, seconds) => dispatch({ type: "fadeClip", id, edge, seconds })}
@@ -1128,10 +1157,23 @@ export function App() {
             ? "Starting engine…"
             : hardware.device === "cuda"
               ? `GPU · ${hardware.name}`
-              : "CPU · isolating long recordings can take a while"}
+              : choosing
+                ? "CPU · isolating runs on the processor and takes a while. With an NVIDIA graphics card it is much faster: see Options."
+                : "CPU · isolating long recordings can take a while"}
         </span>
         {hasTasks && <TasksBar tasks={tasks} onCancel={cancelTask} />}
       </footer>
+      {renaming && clips.some((c) => c.id === renaming) && (
+        <RenameDialog
+          fallback={state.sources[clips.find((c) => c.id === renaming)!.source]?.name ?? "clip"}
+          value={clips.find((c) => c.id === renaming)!.name ?? ""}
+          onSave={(name) => {
+            dispatch({ type: "rename", id: renaming, name });
+            setRenaming(null);
+          }}
+          onClose={() => setRenaming(null)}
+        />
+      )}
       {splitDialog && (
         <SplitDialog
           duration={duration}

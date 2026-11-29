@@ -33,6 +33,8 @@ export interface Clip {
   /** Fades at the clip's own edges, in seconds (absent or 0 = none). */
   fadeIn?: number;
   fadeOut?: number;
+  /** A name the person gave this clip (shown instead of the file's). */
+  name?: string;
 }
 
 /** What the engine receives: a clip without the UI-only id. */

@@ -45,6 +45,7 @@ export type Action =
   | { type: "delete" }
   | { type: "move"; id: string; toIndex: number }
   | { type: "nudge"; delta: -1 | 1 }
+  | { type: "rename"; id: string; name: string }
   | { type: "gain"; db: number }
   | { type: "fade"; edge: "in" | "out"; seconds: number }
   | { type: "fadeClip"; id: string; edge: "in" | "out"; seconds: number }
@@ -289,6 +290,13 @@ function step(state: State, action: Action): State {
       return next === clips ? state : settle(state, commit(state.history, next));
     }
 
+    case "rename": {
+      const target = clips.find((c) => c.id === action.id);
+      const name = action.name.trim().slice(0, 80);
+      if (!target || (target.name ?? "") === name) return state;
+      return settle(state, commit(state.history, clips.map((c) => (c.id === action.id ? (name ? { ...c, name } : withoutName(c)) : c))));
+    }
+
     case "wet": {
       // Only isolated voices have an original to blend with.
       const ids = state.selected.filter((id) => {
@@ -427,6 +435,8 @@ function step(state: State, action: Action): State {
     }
   }
 }
+
+const withoutName = ({ name: _name, ...rest }: Clip): Clip => rest;
 
 function nextPlayhead(clips: readonly Clip[], id: string): number {
   let at = 0;

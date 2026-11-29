@@ -84,5 +84,8 @@ def parse_clips(raw: object, sources: Mapping[str, Source]) -> list[Clip]:
         for value, label in ((fade_in, "fade in"), (fade_out, "fade out")):
             if not 0.0 <= value <= end - start + _END_TOLERANCE:
                 raise ValueError(f"{where} {label} must be between 0 and the clip's length.")
+        name = item.get("name")
+        if name is not None and not (isinstance(name, str) and len(name) <= 120):
+            raise ValueError(f"{where} name must be text of at most 120 characters.")
         clips.append(Clip(source_id, start, end, gain, wet, fade_in=fade_in, fade_out=fade_out))
     return clips

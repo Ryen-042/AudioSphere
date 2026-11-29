@@ -609,3 +609,16 @@ test("shortcuts: combinations, conflicts and what is saved", () => {
   assert.equal(problem(keys, "copy", "Ctrl+C"), null);
   assert.ok(problem(keys, "copy", "Escape"));
 });
+
+test("reducer: a clip's own name is set, trimmed, cleared, undone and kept by a split", () => {
+  let s = run(initialState, { type: "sourcesAdded", sources: [src("s1", 10)] }, { type: "insert", sourceId: "s1" });
+  const id = clipsOf(s)[0]!.id;
+  s = run(s, { type: "rename", id, name: "  Intro  " });
+  assert.equal(clipsOf(s)[0]!.name, "Intro");
+  s = run(s, { type: "seek", t: 4 }, { type: "split" });
+  assert.deepEqual(clipsOf(s).map((c) => c.name), ["Intro", "Intro"]);
+  s = run(s, { type: "undo" }, { type: "rename", id, name: "" });
+  assert.equal("name" in clipsOf(s)[0]!, false); // empty goes back to the file's name
+  s = run(s, { type: "undo" });
+  assert.equal(clipsOf(s)[0]!.name, "Intro");
+});

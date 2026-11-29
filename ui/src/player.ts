@@ -20,6 +20,8 @@ interface Options {
   /** Playback speed (times normal; the pitch is kept). */
   speed: number;
   duration: number;
+  /** Playback jumps back to `start` on reaching `end` (null: no repeat). */
+  loop: { start: number; end: number } | null;
   /** Called every frame while playing, with the timeline position. */
   onTime(seconds: number): void;
   onError(message: string): void;
@@ -34,13 +36,13 @@ export interface Player {
   seek(seconds: number): void;
 }
 
-export function usePlayer({ api, clips, mode, speed, duration, onTime, onError }: Options): Player {
+export function usePlayer({ api, clips, mode, speed, duration, loop, onTime, onError }: Options): Player {
   const audio = useMemo(() => new Audio(), []);
   const [playing, setPlaying] = useState(false);
   const url = useRef<string | null>(null); // latest published preview
   const loaded = useRef<string | null>(null); // what the element currently has
-  const latest = useRef({ onTime, onError, duration });
-  latest.current = { onTime, onError, duration };
+  const latest = useRef({ onTime, onError, duration, loop });
+  latest.current = { onTime, onError, duration, loop };
 
   // The default rate is what a newly loaded stream starts at.
   useEffect(() => {
@@ -85,6 +87,12 @@ export function usePlayer({ api, clips, mode, speed, duration, onTime, onError }
     const onPlay = () => setPlaying(true);
     const onPause = () => setPlaying(false);
     const onEnded = () => {
+      const again = latest.current.loop;
+      if (again) {
+        audio.currentTime = again.start;
+        audio.play().catch(() => {});
+        return;
+      }
       setPlaying(false);
       latest.current.onTime(latest.current.duration);
     };
@@ -109,7 +117,11 @@ export function usePlayer({ api, clips, mode, speed, duration, onTime, onError }
     let frame = 0;
     const tick = () => {
       // Until the new stream's metadata arrives currentTime reads 0: skip.
-      if (audio.readyState >= HAVE_METADATA) latest.current.onTime(audio.currentTime);
+      if (audio.readyState >= HAVE_METADATA) {
+        const again = latest.current.loop;
+        if (again && audio.currentTime >= again.end) audio.currentTime = again.start;
+        latest.current.onTime(audio.currentTime);
+      }
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
