@@ -47,6 +47,12 @@ const prefs: Prefs = {
   autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null,
   exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null,
 };
+const shortOf = (method: string): string => ({ "clean-voice": "Voice Isolator", "separate-best": "RoFormer", "separate-fast": "MDX-Net" })[method] ?? method;
+/** The two output names; compared methods carry their short name. */
+const labelsOf = (method: string, compare?: boolean): [string, string] => {
+  const [wanted, removed] = outputsOf(method);
+  return compare ? [`${wanted} · ${shortOf(method)}`, `${removed} · ${shortOf(method)}`] : [wanted, removed];
+};
 const outputsOf = (method: string) => methods.find((m) => m.id === method)?.outputs ?? methods[0]!.outputs;
 
 function makeSource(name: string, duration: number, channels = 2, origin: string | null = null, generated = false, madeFrom: string | null = origin): Source {
@@ -245,8 +251,8 @@ export const mockApi: Api = {
     return delay(sineWavUrl(sources.get(sourceId)?.duration ?? 2, 330), 20);
   },
 
-  isolate_parts(parts, method) {
-    const [wanted, removed] = outputsOf(method);
+  isolate_parts(parts, method, compare) {
+    const [wanted, removed] = labelsOf(method, compare);
     const id = `j${nextJob++}`;
     const made = parts.map((part) => {
       const name = sources.get(part.source)?.name ?? "audio";
@@ -260,8 +266,8 @@ export const mockApi: Api = {
     return delay(id);
   },
 
-  isolate(sourceId, method) {
-    const [wanted, removed] = outputsOf(method);
+  isolate(sourceId, method, compare) {
+    const [wanted, removed] = labelsOf(method, compare);
     const source = sources.get(sourceId);
     const id = `j${nextJob++}`;
     const result = {

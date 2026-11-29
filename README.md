@@ -127,6 +127,42 @@ changes nothing until **Apply**:
   exporting a library file. Speech gets hard to follow above about 2x.
 - Pausing a library file keeps its playhead on the waveform; clicking the waveform moves it, paused or not.
 
+## Projects, history and tasks
+
+- **History.** Every project is kept automatically as one entry (Open menu's arrow); opening an entry and editing keeps
+  updating that same entry. Saving writes an `.asproj` file and links it to the entry; opening that file continues the
+  entry (autosaved changes newer than the file win). Autosave, how many entries to keep and "clear history" are in Options.
+  Nothing deletes an entry except an explicit delete and the limit.
+- **Tasks.** Model jobs (isolation, model tests) wait in a queue, one at a time; export, combine and the GPU download
+  start at once. The status bar shows the running task and "N more" opens the list with a cancel button for each. Editing
+  carries on meanwhile; a result is applied only to clips that are still what the task was started for.
+- **Library.** The panel can be hidden (Ctrl+B) and resized; files can be grouped (and ungrouped) without leaving the
+  library, and a group can be collapsed.
+
+## Fades
+
+Each clip has a fade in and a fade out (a smooth S-curve). Drag the dots at the top of a clip, use the arrow keys on a
+dot, or type seconds in the **Fade** boxes for the selected clips. Preview and export use the same code, so they match.
+A fade at a seam makes it a real join (no longer seamless); fades that would overlap are shortened.
+
+## Export
+
+**Export…** opens a dialog:
+
+- **What:** the timeline as one file, or every library file as its own file in a folder (a name already taken gets a number).
+- **Preset** (Podcast, Voice small file, Streaming, Archive) or the format, quality (bitrate), speed, loudness and mono by hand.
+  The last choices are remembered.
+- **Loudness** is measured first (EBU R128 through ffmpeg's `loudnorm`) and then set to the target (−23, −16, −14 LUFS or
+  your own) as a plain gain, so the sound is not squeezed; if the peak would go over −1.5 dBTP the filter limits it.
+  **Measure the loudness** shows the timeline's integrated loudness, true peak and range without exporting.
+- **Mono** is the plain average of both channels.
+
+## Comparing isolation methods
+
+In the Isolate chooser, **Compare several methods** runs two or more methods on the same file (or one selected part).
+The timeline is not changed: the results join the library, named by method (for example `talk (vocals · RoFormer)`),
+and the original and every result open side by side in the sync viewer, with a **hear** tick for each.
+
 ## Package
 
 ```powershell

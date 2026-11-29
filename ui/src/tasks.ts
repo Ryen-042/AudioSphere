@@ -12,6 +12,8 @@ export interface TaskInfo {
   clipIds: string[];
   /** The isolation method, for telling the same request from a different one. */
   method?: string;
+  /** One of several methods being compared: the timeline is not touched, and the clips are not marked as waiting. */
+  compare?: boolean;
 }
 
 export type Task = JobState & TaskInfo;

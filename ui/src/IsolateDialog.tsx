@@ -11,6 +11,8 @@ interface Props {
   hardware: Hardware | null;
   initial: string;
   onRun(methodId: string): void;
+  /** Offered when comparing makes sense (one file or one part): run several methods on the same audio. */
+  onCompare?(methodIds: string[]): void;
   onCancel(): void;
   /** Open the dialog for adding and testing models of your own. */
   onModels(): void;
@@ -27,9 +29,14 @@ export function estimateText(method: IsolationMethod, seconds: number, hardware:
 }
 
 /** Choose how to isolate, with what each method does, its pros and cons, and how long it takes. */
-export function IsolateDialog({ methods, target, seconds, hardware, initial, onRun, onCancel, onModels }: Props) {
+export function IsolateDialog({ methods, target, seconds, hardware, initial, onRun, onCompare, onCancel, onModels }: Props) {
   const usable = (id: string) => methods.some((m) => m.id === id && !m.problem);
   const [chosen, setChosen] = useState(usable(initial) ? initial : methods.find((m) => !m.problem)?.id);
+  const [comparing, setComparing] = useState(false);
+  const [picked, setPicked] = useState<string[]>([]); // the methods to compare
+  const toggle = (id: string) => setPicked((list) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id]));
+  const pickedMethods = methods.filter((m) => picked.includes(m.id));
+  const totalSeconds = pickedMethods.reduce((sum, m) => sum + (m.cpuSecondsPerSecond === null ? 0 : seconds * m.cpuSecondsPerSecond), 0);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCancel();
     window.addEventListener("keydown", onKey);
@@ -43,16 +50,29 @@ export function IsolateDialog({ methods, target, seconds, hardware, initial, onR
         <p className="muted">
           {plainDuration(seconds)} of audio will be processed. Pick the tool that matches your recording:
         </p>
+        {onCompare && (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={comparing}
+              onChange={(e) => {
+                setComparing(e.target.checked);
+                setPicked(e.target.checked && chosen ? [chosen] : []);
+              }}
+            />{" "}
+            Compare several methods: they all run on this audio, nothing on the timeline changes, and the results open side by side
+          </label>
+        )}
         <div className="methods" role="radiogroup" aria-label="Isolation method">
           {methods.map((m) => (
-            <label key={m.id} className={`method${chosen === m.id ? " chosen" : ""}${m.problem ? " unusable" : ""}`}>
+            <label key={m.id} className={`method${(comparing ? picked.includes(m.id) : chosen === m.id) ? " chosen" : ""}${m.problem ? " unusable" : ""}`}>
               <input
-                type="radio"
+                type={comparing ? "checkbox" : "radio"}
                 name="method"
                 value={m.id}
-                checked={chosen === m.id}
+                checked={comparing ? picked.includes(m.id) : chosen === m.id}
                 disabled={m.problem !== null}
-                onChange={() => setChosen(m.id)}
+                onChange={() => (comparing ? toggle(m.id) : setChosen(m.id))}
               />
               <div>
                 <strong>
@@ -87,12 +107,21 @@ export function IsolateDialog({ methods, target, seconds, hardware, initial, onR
             Add or test your own models…
           </button>
           <span className="spacer" />
+          {comparing && picked.length >= 2 && totalSeconds > 0 && (
+            <span className="muted">All {picked.length} together: about {plainDuration(totalSeconds)} on this CPU</span>
+          )}
           <button type="button" className="btn" onClick={onCancel}>
             Cancel
           </button>
-          <button type="button" className="btn primary" disabled={!chosen} onClick={() => chosen && onRun(chosen)}>
-            Isolate
-          </button>
+          {comparing ? (
+            <button type="button" className="btn primary" disabled={picked.length < 2} onClick={() => onCompare?.(picked)}>
+              Compare {picked.length >= 2 ? `${picked.length} methods` : "(choose two or more)"}
+            </button>
+          ) : (
+            <button type="button" className="btn primary" disabled={!chosen} onClick={() => chosen && onRun(chosen)}>
+              Isolate
+            </button>
+          )}
         </div>
       </div>
     </div>

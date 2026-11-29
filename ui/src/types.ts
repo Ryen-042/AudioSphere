@@ -140,6 +140,8 @@ export interface IsolationMethod {
   cons: string[];
   /** Seconds of processing per second of audio on the CPU it was measured on; null until a custom model is tested. */
   cpuSecondsPerSecond: number | null;
+  /** A short name for file names when methods are compared. */
+  short?: string;
   /** Library names of the two files made: [the wanted part, what was removed]. */
   outputs: [string, string];
   /** A model the person added to the models folder. */

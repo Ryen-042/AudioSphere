@@ -66,7 +66,7 @@ export function App() {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [silence, setSilence] = useState<SilenceSettings | null>(null); // the silence trimmer, when open
   // The isolation dialog: what is about to be processed, and what to do once a method is chosen.
-  const [choosing, setChoosing] = useState<{ target: string; seconds: number; run(method: string): void } | null>(null);
+  const [choosing, setChoosing] = useState<{ target: string; seconds: number; run(method: string): void; compare?(methodIds: string[]): void } | null>(null);
   const [peaks, setPeaks] = useState<Record<string, Float32Array>>({});
   const [notice, setNotice] = useState<Notice | null>(null);
   // Files a project being opened could not find (it loads once all are located).
@@ -153,8 +153,8 @@ export function App() {
   const benchmarkTask = tasks.find((t) => t.kind === "benchmark") ?? null;
   // clips waiting to be replaced by a task's result
   const processing = useMemo(() => {
-    const ids = new Set(tasks.flatMap((t) => t.clipIds));
-    const whole = new Set(tasks.filter((t) => t.kind === "isolate" && t.clipIds.length === 0).flatMap((t) => t.sourceIds));
+    const ids = new Set(tasks.filter((t) => !t.compare).flatMap((t) => t.clipIds));
+    const whole = new Set(tasks.filter((t) => t.kind === "isolate" && t.clipIds.length === 0 && !t.compare).flatMap((t) => t.sourceIds));
     for (const clip of clips) if (whole.has(clip.source)) ids.add(clip.id);
     return ids;
   }, [tasks, clips]);
@@ -423,7 +423,7 @@ export function App() {
       });
     });
 
-  const choose = (target: string, seconds: number, run: (methodId: string) => void) => {
+  const choose = (target: string, seconds: number, run: (methodId: string) => void, compare?: (methodIds: string[]) => void) => {
     refreshMethods();
     setChoosing({
       target,
@@ -437,12 +437,16 @@ export function App() {
         setChoosing(null);
         run(methodId);
       },
+      compare: compare && ((methodIds) => {
+        setChoosing(null);
+        compare(methodIds);
+      }),
     });
   };
 
   const askIsolate = (sourceId: string) => {
     const source = stateRef.current.sources[sourceId];
-    if (source) choose(`“${source.name}”`, source.duration, (methodId) => isolate(sourceId, methodId));
+    if (source) choose(`“${source.name}”`, source.duration, (methodId) => isolate(sourceId, methodId), (ids) => compareFile(sourceId, ids));
   };
 
   const askIsolateSelection = () => {
@@ -451,14 +455,15 @@ export function App() {
       notify("info", "Drag on the waveform to select the part to isolate.");
       return;
     }
-    choose("the selected part", seconds, isolateSelection);
+    // comparing works on one part: the clips under the highlight or selection must be a single piece
+    choose("the selected part", seconds, isolateSelection, selectedClips.length === 1 ? compareSelection : undefined);
   };
 
   const isolate = (sourceId: string, methodId: string) =>
     attempt(async () => {
       if (!api) return;
       const method = methodNamed(methodId);
-      if (tasks.some((t) => t.kind === "isolate" && t.clipIds.length === 0 && t.method === methodId && t.sourceIds.includes(sourceId))) {
+      if (tasks.some((t) => t.kind === "isolate" && !t.compare && t.clipIds.length === 0 && t.method === methodId && t.sourceIds.includes(sourceId))) {
         return notify("info", "That file is already being isolated with this method.");
       }
       const name = stateRef.current.sources[sourceId]?.name ?? "audio";
@@ -532,6 +537,63 @@ export function App() {
         }
       });
     });
+
+  /**
+   * Runs several methods on the same audio (one file, or one part of it) for comparing. The timeline is not
+   * touched: the results go to the library, and when the last one is done the original and each result open
+   * side by side in the waveform viewer, ready to listen to in turn.
+   */
+  const startCompare = (
+    original: string,
+    methodIds: string[],
+    run: (api: Api, methodId: string) => Promise<string>,
+    sourceIds: string[],
+  ) =>
+    attempt(async () => {
+      if (!api) return;
+      const found: Source[] = [];
+      let waiting = methodIds.length;
+      const settled = () => {
+        waiting -= 1;
+        if (waiting > 0) return;
+        if (found.length === 0) return notify("info", "Nothing to compare: none of the methods finished.");
+        const layers = [original, ...found.map((s) => s.id)].slice(0, LAYER_COLORS.length);
+        player.pause();
+        audition.stop();
+        setViews(layers.map((id, color) => ({ id, color })));
+        setHeardIds([found[0]!.id]);
+        setSync(true);
+        notify("info", `Compare ready: the original and ${found.length} result${found.length === 1 ? "" : "s"} are open side by side. Tick "hear" to listen to each. The timeline was not changed.`);
+      };
+      for (const methodId of methodIds) {
+        const method = methodNamed(methodId);
+        const id = await run(api, methodId);
+        const label = `Compare: ${method?.short ?? method?.name ?? methodId}`;
+        trackJob(id, "isolate", { label, sourceIds, clipIds: [], method: methodId, compare: true }, (done) => {
+          if (done.status === "done") {
+            const result = done.result as IsolateResult | IsolatePartsResult;
+            const made = "parts" in result ? result.parts[0]! : result;
+            dispatch({ type: "sourcesAdded", sources: [made.voice, made.background] });
+            found.push(made.voice);
+          } else if (done.status === "error") {
+            notify("error", done.error ?? "Voice isolation failed.");
+          }
+          settled();
+        });
+      }
+    });
+
+  const compareFile = (sourceId: string, methodIds: string[]) =>
+    startCompare(sourceId, methodIds, (api, methodId) => api.isolate(sourceId, methodId, true), [sourceId]);
+
+  const compareSelection = (methodIds: string[]) => {
+    const prepared = materializeRange(stateRef.current);
+    const targets = clipsOf(prepared).filter((c) => prepared.selected.includes(c.id));
+    if (targets.length !== 1) return notify("info", "Select a single part of the timeline to compare methods on it.");
+    const part = { source: targets[0]!.source, start: targets[0]!.start, end: targets[0]!.end };
+    dispatch({ type: "materializeRange" });
+    return startCompare(part.source, methodIds, (api, methodId) => api.isolate_parts([part], methodId, true), [part.source]);
+  };
 
   // Join the selected clips (they must be next to each other). Pieces that were
   // one stretch of a file simply merge back; anything else is rendered into one
@@ -1086,6 +1148,7 @@ export function App() {
           hardware={hardware}
           initial={lastMethod()}
           onRun={choosing.run}
+          onCompare={choosing.compare}
           onCancel={() => setChoosing(null)}
           onModels={() => setModelsOpen(true)}
         />

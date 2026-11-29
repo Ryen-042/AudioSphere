@@ -32,6 +32,8 @@ class Method:
     # it cannot be used yet, if it cannot.
     custom: bool = False
     problem: str | None = None
+    # A short name for file names when several methods are compared ("RoFormer").
+    short: str = ""
 
     def describe(self) -> dict:
         data = asdict(self)
@@ -56,6 +58,7 @@ METHODS: dict[str, Method] = {
               "Slowest of the three, and the output is mono at 48 kHz"),
         cpu_seconds_per_second=9.7,
         outputs=("voice", "background"),
+        short="Voice Isolator",
     ),
     SEPARATE_BEST: Method(
         id=SEPARATE_BEST,
@@ -70,6 +73,7 @@ METHODS: dict[str, Method] = {
         cpu_seconds_per_second=4.9,
         outputs=("vocals", "music"),
         model_file="vocals_mel_band_roformer.ckpt",
+        short="RoFormer",
     ),
     SEPARATE_FAST: Method(
         id=SEPARATE_FAST,
@@ -84,6 +88,7 @@ METHODS: dict[str, Method] = {
         cpu_seconds_per_second=2.9,
         outputs=("vocals", "music"),
         model_file="Kim_Vocal_2.onnx",
+        short="MDX-Net",
     ),
 }
 

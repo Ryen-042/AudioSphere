@@ -111,7 +111,8 @@ def load(models_dir: Path, model_file: str) -> methods.Method:
         summary=description["summary"], does=description["does"],
         pros=tuple(description["pros"]), cons=tuple(description["cons"]),
         cpu_seconds_per_second=speed, outputs=("vocals", "music"),
-        model_file=model_file, custom=True, problem=_problem(models_dir, model_file))
+        model_file=model_file, custom=True, problem=_problem(models_dir, model_file),
+        short=Path(model_file).stem)
 
 
 def scan(models_dir: Path) -> list[methods.Method]:

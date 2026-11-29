@@ -100,6 +100,7 @@ class Api:
         self._dirty = False  # the timeline has edits that are not saved in a project
         self._next_id = 1
         self._combined = 0  # numbers the "Combined n" files
+        self._made = 0  # numbers the files isolation writes
 
     def _attach(self, window: webview.Window) -> None:
         self._window = window
@@ -586,22 +587,37 @@ class Api:
             self._separator.run(method.model_file, source, voice_path,
                                 background_path, job, start, end)
 
-    def isolate(self, source_id: str, method: str = methods.CLEAN_VOICE) -> str:
+    def _output_stem(self, source: Source) -> str:
+        """A file name stem no other result has, even for the same file made twice in
+        the same second (two methods compared): the second would otherwise reuse the first."""
+        with self._lock:
+            self._made += 1
+            number = self._made
+        return f"{Path(source.path).stem}-{source.id}-{int(time.time())}-{number}"
+
+    @staticmethod
+    def _labels(chosen: methods.Method, compare: bool) -> tuple[str, str]:
+        """The words in the names of the two files a method makes. When several methods are
+        compared they carry the method's short name, so the results can be told apart."""
+        tag = f" \u00b7 {chosen.short or chosen.name}" if compare else ""
+        return f"{chosen.outputs[0]}{tag}", f"{chosen.outputs[1]}{tag}"
+
+    def isolate(self, source_id: str, method: str = methods.CLEAN_VOICE, compare: bool = False) -> str:
         """Starts isolation of one source with the chosen method; returns the
         job id. The job's result holds the new ``voice`` (the wanted part) and
         ``background`` (what was removed) sources."""
         chosen = self._method(method)
         source = self._source(source_id)
         name = self._names[source_id]
-        stem = f"{Path(source.path).stem}-{source.id}-{int(time.time())}"
+        stem = self._output_stem(source)
         voice_path = str(isolated_dir() / f"{stem}.voice.wav")
         background_path = str(isolated_dir() / f"{stem}.background.wav")
 
         def work(job):
             self._run_method(chosen, source, voice_path, background_path, job)
-            voice = self._register(voice_path, f"{name} ({chosen.outputs[0]})")
-            background = self._register(background_path,
-                                        f"{name} ({chosen.outputs[1]})")
+            kept_label, removed_label = self._labels(chosen, compare)
+            voice = self._register(voice_path, f"{name} ({kept_label})")
+            background = self._register(background_path, f"{name} ({removed_label})")
             with self._lock:
                 self._origin[voice.id] = source_id
                 self._parent[voice.id] = self._parent[background.id] = source_id
@@ -632,7 +648,7 @@ class Api:
 
         return self._jobs.start("combine", work)
 
-    def isolate_parts(self, parts: Any, method: str = methods.CLEAN_VOICE) -> str:
+    def isolate_parts(self, parts: Any, method: str = methods.CLEAN_VOICE, compare: bool = False) -> str:
         """Isolates just the given ranges (``[{source, start, end}, ...]``,
         seconds) instead of whole files, so a part of a recording can be cleaned
         without cutting it out and re-importing it. Returns the job id; the
@@ -643,7 +659,6 @@ class Api:
         wanted = parse_clips(parts, sources)
         if len(wanted) > _MAX_PARTS:
             raise ValueError(f"Isolate at most {_MAX_PARTS} parts at a time.")
-        stamp = int(time.time())
 
         def work(job):
             made = []
@@ -652,15 +667,15 @@ class Api:
                 name = re.sub(r"\.[A-Za-z0-9]{1,5}(?= |$)", "",
                               self._names[part.source], count=1)
                 label = f"{name} [{_clock(part.start)}\u2013{_clock(part.end)}]"
-                stem = f"{Path(source.path).stem}-{source.id}-{stamp}-{index}"
+                stem = f"{self._output_stem(source)}-{index}"
                 voice_path = str(isolated_dir() / f"{stem}.voice.wav")
                 background_path = str(isolated_dir() / f"{stem}.background.wav")
                 self._run_method(chosen, source, voice_path, background_path,
                                  _Slice(job, index, len(wanted)), part.start,
                                  part.end)
-                voice = self._register(voice_path, f"{label} ({chosen.outputs[0]})")
-                background = self._register(background_path,
-                                            f"{label} ({chosen.outputs[1]})")
+                kept_label, removed_label = self._labels(chosen, compare)
+                voice = self._register(voice_path, f"{label} ({kept_label})")
+                background = self._register(background_path, f"{label} ({removed_label})")
                 with self._lock:
                     # a part of an isolated voice still compares with the true
                     # original

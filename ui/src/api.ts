@@ -50,7 +50,8 @@ export interface Api {
   measure_loudness(clips: ClipDto[], speed: number, options?: Partial<ExportOptions>): Promise<string>;
   /** The isolation methods on offer, with what each does and how fast it is. */
   isolation_methods(): Promise<IsolationMethod[]>;
-  isolate(sourceId: string, method: string): Promise<string>;
+  /** `compare`: the results' names carry the method's short name, so several methods can be told apart. */
+  isolate(sourceId: string, method: string, compare?: boolean): Promise<string>;
   gpu_status(): Promise<GpuStatus>;
   /** Downloads what is missing and installs the GPU files; the job result is {found}. */
   gpu_install(): Promise<string>;
@@ -91,7 +92,7 @@ export interface Api {
   /** Renders clips into one new library file; the job result is CombineResult. */
   combine_clips(clips: ClipDto[]): Promise<string>;
   /** Isolates only these ranges (source seconds); the job result is IsolatePartsResult. */
-  isolate_parts(parts: { source: string; start: number; end: number }[], method: string): Promise<string>;
+  isolate_parts(parts: { source: string; start: number; end: number }[], method: string, compare?: boolean): Promise<string>;
   /** URL that plays several whole files added together, each starting `offset` seconds late. */
   preview_layers(layers: { source: string; offset: number }[], duration: number): Promise<string>;
   /** URL that plays one whole file, for auditioning it from the library. */

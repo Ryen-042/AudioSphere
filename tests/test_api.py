@@ -900,3 +900,21 @@ def test_library_names_become_valid_file_names(api, imported):
     assert api._file_stem(imported["id"]) == "a_b_c_d_e"
     api._names[imported["id"]] = "talk.wav (voice)"
     assert api._file_stem(imported["id"]) == "talk (voice)"
+
+
+def test_compared_methods_name_their_results_by_method(api, imported):
+    from audiosphere.engine import methods
+    plain = wait(api, api.isolate(imported["id"]))["result"]
+    assert plain["voice"]["name"] == "talk.wav (voice)"  # one method: names as before
+    compared = wait(api, api.isolate(imported["id"], methods.CLEAN_VOICE, True))["result"]
+    assert compared["voice"]["name"] == "talk.wav (voice \u00b7 Voice Isolator)"
+    assert compared["background"]["name"] == "talk.wav (background \u00b7 Voice Isolator)"
+    parts = wait(api, api.isolate_parts([{"source": imported["id"], "start": 0.0, "end": 1.0}], methods.CLEAN_VOICE, True))
+    assert parts["result"]["parts"][0]["voice"]["name"].endswith("(voice \u00b7 Voice Isolator)")
+    assert compared["voice"]["madeFrom"] == imported["id"]  # grouped under the file like any other result
+    assert compared["voice"]["id"] != plain["voice"]["id"]  # a second result in the same second is a new file, not the first one
+
+
+def test_every_method_has_a_short_name_for_comparing():
+    from audiosphere.engine import methods
+    assert [m.short for m in methods.METHODS.values()] == ["Voice Isolator", "RoFormer", "MDX-Net"]
