@@ -1,18 +1,25 @@
 /** Typed access to the Python engine exposed by pywebview (`window.pywebview.api`). */
 import type { ClipDto, Format, GpuStatus, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
 
-/** One automatic copy of the work: the first imported file's name and when it was last edited (seconds since 1970). */
+/** A project in the history: the first imported file's name, when it was last edited (seconds since 1970),
+ * whether it has edits that are not in its saved file, and that file's name if it was saved. */
 export interface HistoryEntry {
   id: string;
   title: string;
   modified: number;
-  clean: boolean;
+  dirty: boolean;
+  saved: boolean;
+  file: string | null;
 }
 
-export interface RecentProject {
-  name: string;
-  folder: string;
-  modified: number;
+/** What the person can change; the engine checks every value. */
+export interface Prefs {
+  autosave: boolean;
+  historyLimit: number;
+  libraryWidth: number;
+  libraryHidden: boolean;
+  /** Height in px of the main waveform; null fills the space the window leaves. */
+  trackHeight: number | null;
 }
 
 export interface Api {
@@ -41,20 +48,23 @@ export interface Api {
   remove_source(sourceId: string): Promise<void>;
   /** Tells the engine whether the timeline has unsaved edits (it asks before closing or opening over them). */
   set_dirty(dirty: boolean): Promise<void>;
-  /** Keeps an automatic copy of the timeline. */
+  /** Updates this project's entry in the history (created on the first call; does nothing when autosave is off). */
   autosave(clips: ClipDto[]): Promise<void>;
-  /** The newest automatic copy that was left unsaved, to offer at start-up. */
+  /** The newest project, if it was left with unsaved edits and not offered yet. */
   recovery_info(): Promise<HistoryEntry | null>;
-  /** Every automatic copy, newest first. */
+  /** The projects, newest first. */
   history(): Promise<HistoryEntry[]>;
-  /** Opens a copy (null if the person declined losing unsaved edits). It stays in the history. */
-  restore_history(id: string): Promise<OpenResult | null>;
+  /** Opens a project from the history and carries on with it (null if the person declined losing unsaved edits). */
+  open_history(id: string): Promise<OpenResult | null>;
+  /** Deletes the autosaved copy only: a saved file and the audio stay. */
   delete_history(id: string): Promise<void>;
-  /** The timeline was saved, replaced or emptied: its copy is kept but not offered at start-up. */
-  end_session(): Promise<void>;
-  /** The projects opened or saved last, newest first. */
-  recent_projects(): Promise<RecentProject[]>;
-  open_recent(index: number): Promise<OpenResult | null>;
+  clear_history(): Promise<void>;
+  /** Empties the engine's library for a new project; false if the person declined losing unsaved edits. */
+  new_project(): Promise<boolean>;
+  get_prefs(): Promise<Prefs>;
+  set_prefs(changes: Partial<Prefs>): Promise<Prefs>;
+  /** Puts a library file under another (a group), or on its own with null. */
+  set_group(sourceId: string, parentId: string | null): Promise<void>;
   /** The folder to copy extra isolation models into. */
   models_folder(): Promise<string>;
   open_models_folder(): Promise<void>;

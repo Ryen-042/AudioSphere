@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import secrets
 import subprocess
 import sys
 import threading
@@ -23,13 +22,14 @@ import webview
 
 from dataclasses import replace
 
-from audiosphere import gpu
+from audiosphere import gpu, prefs
 from audiosphere.engine import benchmark, custom, isolate, media, methods, render, separate
 from audiosphere.engine.jobs import Jobs
 from audiosphere.engine.media import Source
 from audiosphere.engine.preview import PreviewServer
 from audiosphere.engine.project import Clip, parse_clips
-from audiosphere.paths import combined_dir, history_dir, isolated_dir, recovery_file
+from audiosphere.history import History, new_id
+from audiosphere.paths import combined_dir, isolated_dir
 
 PROJECT_VERSION = 1
 _MAX_PARTS = 100
@@ -55,9 +55,6 @@ _AUDIO_TYPES = (
     "*.wma;*.mp4;*.mov;*.mkv;*.webm)",
     "All files (*.*)",
 )
-_MAX_RECENT = 8
-_MAX_HISTORY = 20  # automatic copies kept (the oldest go first)
-_HISTORY_ID = re.compile("^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 _PROJECT_TYPES = ("AudioSphere project (*.asproj)",)
 
 
@@ -89,7 +86,8 @@ class Api:
         self._offset: dict[str, float] = {}
         # any file made by Isolate -> the file it was made from (voice and background)
         self._parent: dict[str, str] = {}
-        self._session: str | None = None  # this session's automatic copy, once there is one
+        self._history = History()
+        self._session: str | None = None  # the history entry of the project being edited, once it has one
         self._preview = PreviewServer()
         # Library auditioning has its own server, so playing a file there can
         # never evict the stream the timeline is playing.
@@ -97,7 +95,7 @@ class Api:
         # ... and so does the synced playback of several of them
         self._layer_preview = PreviewServer()
         # a project waiting for missing files: (document, relocated paths)
-        self._pending: tuple[dict[str, Any], dict[str, str]] | None = None
+        self._pending: tuple[dict[str, Any], dict[str, str], Any] | None = None
         self._dirty = False  # the timeline has edits that are not saved in a project
         self._next_id = 1
         self._combined = 0  # numbers the "Combined n" files
@@ -106,14 +104,14 @@ class Api:
         self._window = window
 
     def _confirm_discard(self, question: str) -> bool:
-        """True if nothing unsaved would be lost, or the person agrees to it. The
-        automatic copy stays on disk, so the work is offered back at the next start."""
-        if not self._dirty or self._window is None:
+        """True if nothing would be lost, or the person agrees to it. With autosave
+        on the work is kept in the history, so nothing is asked."""
+        if not self._dirty or self._window is None or prefs.get_prefs()["autosave"]:
             return True
         return bool(self._window.create_confirmation_dialog(
             "Unsaved changes",
-            f"{question}\n\nThe timeline has changes that are not saved in a project. "
-            "They are kept automatically and offered back the next time AudioSphere starts."))
+            f"{question}\n\nThe timeline has changes that are not saved in a project, "
+            "and autosave is off, so they will be lost."))
 
     def _on_closing(self) -> bool:
         return self._confirm_discard("Close AudioSphere?")
@@ -192,7 +190,7 @@ class Api:
             elif not self._confirm_discard("Open this project?"):
                 return
             else:
-                result = {"opened": self._open_remembered(projects[0])}
+                result = {"opened": self._open_file(projects[0])}
         except ValueError as error:
             result = {"error": str(error)}
         if self._window is not None:
@@ -276,6 +274,26 @@ class Api:
             self._origin.pop(source_id, None)
             self._offset.pop(source_id, None)
             self._parent.pop(source_id, None)
+            for child in [c for c, p in self._parent.items() if p == source_id]:
+                del self._parent[child]  # its group is gone: it stands alone
+
+    def set_group(self, source_id: str, parent_id: str | None) -> None:
+        """Puts a library file under another one (a group) or, with ``None``, back
+        on its own. Nothing is removed from the library."""
+        with self._lock:
+            if source_id not in self._sources or (
+                    parent_id is not None and parent_id not in self._sources):
+                raise ValueError("Unknown audio file.")
+            if parent_id is None:
+                self._parent.pop(source_id, None)
+                return
+            walk, seen = parent_id, set()
+            while walk is not None and walk not in seen:  # a file cannot sit under itself
+                if walk == source_id:
+                    raise ValueError("A file cannot be grouped under one of its own members.")
+                seen.add(walk)
+                walk = self._parent.get(walk)
+            self._parent[source_id] = parent_id
 
     def preview_source(self, source_id: str) -> str:
         """URL that plays one whole audio file, so it can be auditioned from
@@ -569,7 +587,100 @@ class Api:
 
         return self._jobs.start("isolate", work)
 
-    # ----- API: projects -------------------------------------------------
+    # ----- API: projects and their history -------------------------------
+    # A project is a history entry: opening one and editing keeps updating that
+    # same entry. "Save" also writes a .asproj file and links it to the entry;
+    # opening that file later continues the entry.
+
+    def get_prefs(self) -> dict[str, Any]:
+        return prefs.get_prefs()
+
+    def set_prefs(self, changes: Any) -> dict[str, Any]:
+        return prefs.set_prefs(changes)
+
+    def set_dirty(self, dirty: bool) -> None:
+        """The UI says whether the timeline has edits that are not in a saved file
+        (used for the close and open warnings when autosave is off)."""
+        self._dirty = bool(dirty)
+
+    def autosave(self, clips: Any) -> None:
+        """Updates this project's history entry (creating it on the first call)."""
+        if prefs.get_prefs()["autosave"]:
+            self._write_entry(clips, dirty=True)
+
+    _KEEP = object()
+
+    def _write_entry(self, clips: Any, dirty: bool, saved_path: Any = _KEEP) -> None:
+        if self._session is None:
+            self._session = new_id()
+        if saved_path is self._KEEP:
+            try:
+                saved_path = self._history.read(self._session).get("savedPath")
+            except ValueError:
+                saved_path = None
+        sources = self._sources_snapshot()
+        document = self._document(clips, sources, title=self._title(sources),
+                                  savedPath=saved_path, dirty=dirty, offered=False)
+        self._history.write(self._session, document)
+        self._history.prune(prefs.get_prefs()["historyLimit"], protect=self._session)
+
+    def history(self) -> list[dict[str, Any]]:
+        """The projects, newest first: ``id``, ``title`` (the first file imported),
+        ``modified`` (seconds since 1970), ``dirty`` (edits not in its saved file),
+        ``saved`` and ``file`` (the saved file's name, if any)."""
+        self._history.migrate_old()
+        return [{k: v for k, v in e.items() if k != "offered"} for e in self._history.entries()]
+
+    def recovery_info(self) -> dict[str, Any] | None:
+        """The project to offer at start-up: the newest one, if it was left with
+        unsaved edits. Each project is offered once."""
+        self._history.migrate_old()
+        entries = self._history.entries()
+        if not entries or not entries[0]["dirty"] or entries[0]["offered"]:
+            return None
+        self._history.update(entries[0]["id"], offered=True)
+        return {k: v for k, v in entries[0].items() if k != "offered"}
+
+    def open_history(self, history_id: str) -> dict[str, Any] | None:
+        """Opens a project from the history and carries on with it (same result as
+        ``open_project``, plus ``dirty``). ``None`` if the person declined."""
+        self._history.read(history_id)  # fails for an unknown or damaged entry
+        if not self._confirm_discard("Open this project?"):
+            return None
+        return self._open_entry(history_id)
+
+    def _open_entry(self, entry_id: str) -> dict[str, Any]:
+        dirty = self._history.read(entry_id)["dirty"] is True
+
+        def adopt(result: dict[str, Any]) -> dict[str, Any]:
+            self._session = entry_id
+            self._history.update(entry_id, offered=True)
+            return {**result, "dirty": dirty}
+
+        return self._read_project(str(self._history.path_of(entry_id)), adopt)
+
+    def delete_history(self, history_id: str) -> None:
+        """Deletes a project's autosaved copy (its saved file and audio stay)."""
+        self._history.delete(history_id)
+        if self._session == history_id:
+            self._session = None
+
+    def clear_history(self) -> None:
+        self._history.clear()
+        self._session = None
+
+    def new_project(self) -> bool:
+        """Empties the library for a fresh project. False if the person declined."""
+        if self._jobs.busy():
+            raise ValueError("Wait for the current task to finish.")
+        if not self._confirm_discard("Start a new project?"):
+            return False
+        with self._lock:
+            self._sources, self._names = {}, {}
+            self._origin, self._offset, self._parent = {}, {}, {}
+            self._next_id = 1
+        self._session, self._dirty = None, False
+        return True
 
     def save_project(self, clips: Any) -> str | None:
         assert self._window is not None
@@ -584,116 +695,10 @@ class Api:
         if not path.lower().endswith(".asproj"):
             path += ".asproj"
         self._write_project(clips, path)
-        self._remember(path)
+        # the project's entry follows the file (an existing one for this file is reused)
+        self._session = self._history.find(path) or self._session
+        self._write_entry(clips, dirty=False, saved_path=os.path.abspath(path))
         return path
-
-    # ----- API: automatic copies (history) -------------------------------
-
-    def set_dirty(self, dirty: bool) -> None:
-        """The UI says whether the timeline has unsaved edits (for the close and
-        open warnings)."""
-        self._dirty = bool(dirty)
-
-    def autosave(self, clips: Any) -> None:
-        """Keeps an automatic copy of the timeline. Every editing session has its
-        own, replaced on each call; earlier sessions' copies are never touched."""
-        if self._session is None:
-            self._session = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
-        sources = self._sources_snapshot()
-        self._write_project(clips, str(self._history_file(self._session)),
-                            title=self._title(sources), clean=False)
-        for old in self._history_files()[_MAX_HISTORY:]:
-            old.unlink(missing_ok=True)
-
-    def end_session(self) -> None:
-        """The timeline is saved, replaced or empty: this session's copy stays in
-        the history but is no longer offered at start-up. Edits after this begin
-        a new copy."""
-        session, self._session = self._session, None
-        if session is not None:
-            self._set_clean(self._history_file(session))
-
-    @staticmethod
-    def _history_file(history_id: str) -> Path:
-        if not isinstance(history_id, str) or _HISTORY_ID.match(history_id) is None:
-            raise ValueError("Unknown history entry.")
-        return history_dir() / f"{history_id}.asproj"
-
-    @staticmethod
-    def _history_files() -> list[Path]:
-        """The automatic copies, newest first."""
-        found = []
-        for path in history_dir().glob("*.asproj"):
-            try:
-                found.append((path.stat().st_mtime, path))
-            except OSError:
-                pass
-        return [p for _, p in sorted(found, key=lambda item: item[0], reverse=True)]
-
-    @staticmethod
-    def _set_clean(path: Path) -> None:
-        try:
-            stat = path.stat()
-            document = json.loads(path.read_text(encoding="utf-8"))
-            document["clean"] = True
-            temporary = path.with_name(path.name + ".part")
-            temporary.write_text(json.dumps(document, indent=1), encoding="utf-8")
-            os.replace(temporary, path)
-            os.utime(path, (stat.st_atime, stat.st_mtime))  # "last edited" stays true
-        except (OSError, ValueError):
-            pass
-
-    @staticmethod
-    def _migrate_old_copy() -> None:
-        """Older versions kept one ``recovery.asproj``: it becomes a history entry."""
-        old = recovery_file()
-        if old.is_file():
-            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(old.stat().st_mtime))
-            os.replace(old, history_dir() / f"{stamp}-{secrets.token_hex(3)}.asproj")
-
-    def history(self) -> list[dict[str, Any]]:
-        """The automatic copies, newest first: ``id``, ``title`` (the first file
-        imported), ``modified`` (seconds since 1970) and whether it is ``clean``
-        (saved or replaced, so not offered at start-up)."""
-        self._migrate_old_copy()
-        entries = []
-        for path in self._history_files():
-            try:
-                document = json.loads(path.read_text(encoding="utf-8"))
-                title = document.get("title")
-                entries.append({
-                    "id": path.stem,
-                    "title": title if isinstance(title, str) and title else "Untitled",
-                    "modified": path.stat().st_mtime,
-                    "clean": document.get("clean") is True,
-                })
-            except (OSError, ValueError, AttributeError):
-                continue
-        return entries
-
-    def recovery_info(self) -> dict[str, Any] | None:
-        """The newest copy that was left unsaved, to offer at start-up."""
-        return next((e for e in self.history() if not e["clean"]), None)
-
-    def restore_history(self, history_id: str) -> dict[str, Any] | None:
-        """Opens an automatic copy (same result as ``open_project``). The copy
-        stays in the history untouched; further edits go to a new one."""
-        path = self._history_file(history_id)
-        if not path.is_file():
-            raise ValueError("That automatic copy no longer exists.")
-        if not self._confirm_discard("Open this autosaved work?"):
-            return None
-        opened = self._read_project(str(path))
-        if "sources" in opened:  # loaded (not waiting for missing files)
-            self._session = None
-            self._set_clean(path)
-        return opened
-
-    def delete_history(self, history_id: str) -> None:
-        path = self._history_file(history_id)
-        path.unlink(missing_ok=True)
-        if self._session == history_id:
-            self._session = None
 
     def _title(self, sources: dict[str, Source]) -> str:
         """The file the work began with: the first imported one (else the first)."""
@@ -702,10 +707,9 @@ class Api:
         chosen = (imported or ordered or [None])[0]
         return self._names[chosen.id] if chosen else "Untitled"
 
-    def _write_project(self, clips: Any, path: str, **extra: Any) -> None:
-        sources = self._sources_snapshot()
+    def _document(self, clips: Any, sources: dict[str, Source], **extra: Any) -> dict[str, Any]:
         parse_clips(clips, sources)
-        document = {
+        return {
             **extra,
             "version": PROJECT_VERSION,
             "sources": [{
@@ -718,6 +722,9 @@ class Api:
             } for s in sources.values()],
             "clips": clips,
         }
+
+    def _write_project(self, clips: Any, path: str) -> None:
+        document = self._document(clips, self._sources_snapshot())
         temporary = path + ".part"
         try:
             Path(temporary).write_text(json.dumps(document, indent=1),
@@ -734,41 +741,27 @@ class Api:
         path = _first(
             self._window.create_file_dialog(webview.FileDialog.OPEN,
                                             file_types=_PROJECT_TYPES))
-        return None if path is None else self._open_remembered(path)
+        return None if path is None else self._open_file(path)
 
-    def _open_remembered(self, path: str) -> dict[str, Any]:
-        opened = self._read_project(path)
-        self._remember(path)
-        return opened
-
-    def _remember(self, path: str) -> None:
-        """Puts a project at the top of the recent list."""
+    def _open_file(self, path: str) -> dict[str, Any]:
+        """Opens a saved project file and carries on in its history entry. If that
+        entry has newer unsaved edits, those are opened instead (and the result says so)."""
         path = os.path.abspath(path)
-        listed = [p for p in self._recent_paths()
-                  if os.path.normcase(p) != os.path.normcase(path)]
-        gpu.save_settings(recentProjects=([path] + listed)[:_MAX_RECENT])
+        entry = self._history.find(path)
+        if entry is not None and self._history.read(entry)["dirty"] is True:
+            opened = self._open_entry(entry)
+            if "sources" in opened:
+                opened["note"] = "Opened your autosaved changes, which are newer than the saved file."
+            return opened
 
-    @staticmethod
-    def _recent_paths() -> list[str]:
-        found = gpu.load_settings().get("recentProjects")
-        return [p for p in found if isinstance(p, str) and os.path.isfile(p)] \
-            if isinstance(found, list) else []
+        def adopt(result: dict[str, Any]) -> dict[str, Any]:
+            self._session = self._history.find(path)
+            self._write_entry(result["clips"], dirty=False, saved_path=path)
+            return {**result, "dirty": False}
 
-    def recent_projects(self) -> list[dict[str, Any]]:
-        """The projects opened or saved last, newest first (files that are gone
-        are left out). ``open_recent`` takes a position in this list."""
-        return [{"name": Path(p).stem, "folder": str(Path(p).parent),
-                 "modified": os.path.getmtime(p)} for p in self._recent_paths()]
+        return self._read_project(path, adopt)
 
-    def open_recent(self, index: int) -> dict[str, Any] | None:
-        recent = self._recent_paths()
-        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(recent):
-            raise ValueError("That project is no longer in the list.")
-        if not self._confirm_discard("Open this project?"):
-            return None
-        return self._open_remembered(recent[index])
-
-    def _read_project(self, path: str) -> dict[str, Any]:
+    def _read_project(self, path: str, adopt: Any = None) -> dict[str, Any]:
         try:
             document = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
@@ -784,7 +777,7 @@ class Api:
         for entry in entries:
             if _SOURCE_ID.match(entry["id"]) is None:
                 raise ValueError(f"Invalid source id {entry['id']!r}.")
-        return self._open_document(document, {})
+        return self._open_document(document, {}, adopt)
 
     def relink(self, source_id: str) -> dict[str, Any]:
         """Asks for the new location of a file the project being opened could
@@ -794,7 +787,7 @@ class Api:
         pending = self._pending
         if pending is None:
             raise ValueError("No project is waiting for its missing files.")
-        document, moved = pending
+        document, moved, adopt = pending
         if not any(e["id"] == source_id for e in document["sources"]):
             raise ValueError("Unknown audio file.")
         chosen = _first(
@@ -809,10 +802,10 @@ class Api:
                 candidate = beside / Path(other["path"]).name
                 if candidate.is_file():
                     moved[other["id"]] = str(candidate)
-        return self._open_document(document, moved)
+        return self._open_document(document, moved, adopt)
 
-    def _open_document(self, document: dict[str, Any],
-                       moved: dict[str, str]) -> dict[str, Any]:
+    def _open_document(self, document: dict[str, Any], moved: dict[str, str],
+                       adopt: Any = None) -> dict[str, Any]:
         """Loads a project whose source list is well-formed. ``moved`` maps
         source ids to paths the user located instead of the saved ones. If
         files are still missing nothing is loaded: they are returned, and the
@@ -821,7 +814,8 @@ class Api:
         for entry in document["sources"]:
             file = moved.get(entry["id"], entry["path"])
             name, origin = entry.get("name"), entry.get("origin")
-            made_from = entry.get("madeFrom")
+            # projects saved before groups existed: a voice sits in the group of its original
+            made_from = entry["madeFrom"] if "madeFrom" in entry else origin
             offset = entry.get("originOffset")
             offset = float(offset) if isinstance(offset, (int, float)) and \
                 not isinstance(offset, bool) and offset >= 0 and \
@@ -839,7 +833,7 @@ class Api:
                            origin if isinstance(origin, str) else None,
                            offset, made_from if isinstance(made_from, str) else None))
         if missing:
-            self._pending = (document, moved)
+            self._pending = (document, moved, adopt)
             return {"missing": missing}
         self._pending = None
 
@@ -871,7 +865,8 @@ class Api:
             self._parent = parents
             self._offset = {v: o for v, o in offsets.items() if v in origins}
             self._next_id = highest + 1
-        return {
+        loaded_project = {
             "sources": [self._info(s) for s, _ in staged.values()],
             "clips": clips,
         }
+        return adopt(loaded_project) if adopt else loaded_project

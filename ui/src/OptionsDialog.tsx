@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { errorMessage, type Api } from "./api.ts";
 import { JobBar } from "./JobBar.tsx";
+import type { Prefs } from "./api.ts";
 import type { GpuStatus, JobState } from "./types.ts";
 
 interface Props {
@@ -9,6 +10,8 @@ interface Props {
   job: JobState | null;
   onInstall(): void;
   onRestart(): void;
+  prefs: Prefs;
+  onPrefs(changes: Partial<Prefs>): void;
   onCancelJob(): void;
   onClose(): void;
 }
@@ -16,7 +19,8 @@ interface Props {
 const gb = (mb: number) => `${(mb / 1000).toFixed(1)} GB`;
 
 /** The app's settings. For now: the optional GPU components. */
-export function OptionsDialog({ api, job, onInstall, onRestart, onCancelJob, onClose }: Props) {
+export function OptionsDialog({ api, job, onInstall, onRestart, prefs, onPrefs, onCancelJob, onClose }: Props) {
+  const [clearing, setClearing] = useState(false);
   const [gpu, setGpu] = useState<GpuStatus | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const downloading = job?.kind === "download";
@@ -46,6 +50,57 @@ export function OptionsDialog({ api, job, onInstall, onRestart, onCancelJob, onC
     <div className="scrim">
       <div className="dialog wide" role="dialog" aria-modal="true" aria-labelledby="options-title">
         <h2 id="options-title">Options</h2>
+        <h3>Work history</h3>
+        <p className="muted">
+          Your work is kept automatically, one entry per project, so closing the app or a crash never loses it. Entries
+          are listed in the Open menu's arrow.
+        </p>
+        <label className="check">
+          <input type="checkbox" checked={prefs.autosave} onChange={(e) => onPrefs({ autosave: e.target.checked })} /> Keep
+          my work automatically
+        </label>
+        <div className="row">
+          <label className="check">
+            Keep the newest{" "}
+            <input
+              type="number"
+              min={5}
+              max={100}
+              value={prefs.historyLimit}
+              onChange={(e) => {
+                const value = Math.round(Number(e.target.value));
+                if (value >= 5 && value <= 100) onPrefs({ historyLimit: value });
+              }}
+              aria-label="Number of projects to keep in the history"
+            />{" "}
+            projects
+          </label>
+          {clearing ? (
+            <>
+              <span>Delete the whole history? Saved files and audio stay.</span>
+              <button
+                type="button"
+                className="btn danger"
+                onClick={() => {
+                  setClearing(false);
+                  void api.clear_history().catch((error) => setMessage(errorMessage(error)));
+                }}
+              >
+                Delete it
+              </button>
+              <button type="button" className="btn" onClick={() => setClearing(false)}>
+                Keep it
+              </button>
+            </>
+          ) : (
+            <button type="button" className="btn" onClick={() => setClearing(true)}>
+              Clear history…
+            </button>
+          )}
+        </div>
+        {!prefs.autosave && (
+          <p className="warn">Autosave is off: the app asks before closing or opening over changes you have not saved.</p>
+        )}
         <h3>Faster isolation with your graphics card</h3>
         <p className="muted">
           Isolating a voice is much faster on an NVIDIA graphics card. It needs a one-time download; everything else

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { GAIN_MAX_DB, GAIN_MIN_DB } from "./edit.ts";
-import type { HistoryEntry, RecentProject } from "./api.ts";
+import type { HistoryEntry } from "./api.ts";
 import { formatSpeed, formatTime, formatWhen, SPEEDS } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import { FORMATS } from "./types.ts";
@@ -61,14 +61,15 @@ interface Props {
   onExport(): void;
   onSave(): void;
   onOpen(): void;
-  /** Projects opened or saved lately, newest first. */
-  recent: RecentProject[];
-  /** Automatic copies of earlier work, newest first. */
+  /** The projects kept automatically, newest first. */
   history: HistoryEntry[];
-  /** The Open menu was opened (refresh its lists). */
+  /** The projects menu was opened (refresh its list). */
   onMenuOpen(): void;
-  onOpenRecent(index: number): void;
+  onNewProject(): void;
   onOpenHistory(id: string): void;
+  onDeleteHistory(id: string): void;
+  libraryHidden: boolean;
+  onToggleLibrary(): void;
   onOptions(): void;
   /** The silence trimmer is open (its panel shows above the timeline). */
   trimming: boolean;
@@ -100,20 +101,21 @@ function IconButton(props: {
   );
 }
 
-/** Open a project, with a menu of the ones used lately. */
+/** Open a project file, with a menu of the projects in the history (the work kept automatically). */
 function OpenButton(p: {
   busy: boolean;
-  recent: RecentProject[];
   history: HistoryEntry[];
   onMenuOpen(): void;
   onOpen(): void;
-  onOpenRecent(index: number): void;
+  onNewProject(): void;
   onOpenHistory(id: string): void;
+  onDeleteHistory(id: string): void;
 }) {
   const [open, setOpen] = useState(false);
+  const [asking, setAsking] = useState<string | null>(null); // the entry whose delete is being confirmed
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!open) return;
+    if (!open) return setAsking(null);
     const outside = (e: Event) => {
       if (!box.current?.contains(e.target as Node)) setOpen(false);
     };
@@ -125,14 +127,18 @@ function OpenButton(p: {
       document.removeEventListener("keydown", escape);
     };
   }, [open]);
+  const choose = (action: () => void) => () => {
+    setOpen(false);
+    action();
+  };
 
   return (
     <div className="split-button" ref={box}>
       <button
         type="button"
         className="btn icon"
-        title="Open project (Ctrl+O)"
-        aria-label="Open project"
+        title="Open a project file (Ctrl+O)"
+        aria-label="Open project file"
         disabled={p.busy}
         onClick={p.onOpen}
       >
@@ -142,8 +148,8 @@ function OpenButton(p: {
       <button
         type="button"
         className="btn icon chevron"
-        title="Recent projects"
-        aria-label="Recent projects"
+        title="Projects: new, and the work kept automatically"
+        aria-label="Projects"
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={p.busy}
@@ -155,41 +161,49 @@ function OpenButton(p: {
         <Icon name="chevron" size={14} />
       </button>
       {open && (
-        <div className="menu wide" role="menu">
-          <p className="menu-head muted">Saved projects</p>
-          {p.recent.length === 0 && <p className="menu-note muted">None yet. Save a project to list it here.</p>}
-          {p.recent.map((r, i) => (
-            <button
-              key={`${r.folder}/${r.name}`}
-              type="button"
-              role="menuitem"
-              title={r.folder}
-              onClick={() => {
-                setOpen(false);
-                p.onOpenRecent(i);
-              }}
-            >
-              <span className="menu-name">{r.name}</span>
-              <span className="muted">{formatWhen(r.modified)}</span>
-            </button>
-          ))}
-          <p className="menu-head muted">Autosaved work</p>
-          {p.history.length === 0 && <p className="menu-note muted">Your work is kept here automatically as you edit.</p>}
-          {p.history.map((h) => (
-            <button
-              key={h.id}
-              type="button"
-              role="menuitem"
-              title={h.clean ? "Saved or replaced since" : "Was not saved in a project"}
-              onClick={() => {
-                setOpen(false);
-                p.onOpenHistory(h.id);
-              }}
-            >
-              <span className="menu-name">{h.title}</span>
-              <span className="muted">{formatWhen(h.modified)}</span>
-            </button>
-          ))}
+        <div className="menu history" role="menu">
+          <button type="button" role="menuitem" onClick={choose(p.onNewProject)}>
+            <span className="menu-name">New project</span>
+          </button>
+          <p className="menu-head muted">Projects (kept automatically)</p>
+          {p.history.length === 0 && (
+            <p className="menu-note muted">Your work is kept here as you edit. Turn this off in Options.</p>
+          )}
+          {p.history.map((h) =>
+            asking === h.id ? (
+              <div key={h.id} className="history-ask" role="group" aria-label={`Delete ${h.title}?`}>
+                <span className="menu-name">Delete this project from the history?</span>
+                <button type="button" className="btn small danger" onClick={() => { setAsking(null); p.onDeleteHistory(h.id); }}>
+                  Delete
+                </button>
+                <button type="button" className="btn small" onClick={() => setAsking(null)}>
+                  Keep
+                </button>
+              </div>
+            ) : (
+              <div key={h.id} className="history-row">
+                <button
+                  type="button"
+                  role="menuitem"
+                  title={`${h.title}${h.file ? `\nSaved as ${h.file}.asproj` : "\nNot saved to a file"}${h.dirty && h.file ? "\nHas changes that are not in the file" : ""}`}
+                  onClick={choose(() => p.onOpenHistory(h.id))}
+                >
+                  {h.saved && <Icon name="save" size={13} />}
+                  <span className="menu-name">{h.title}</span>
+                  <span className="muted when">{formatWhen(h.modified)}</span>
+                </button>
+                <button
+                  type="button"
+                  className="history-delete"
+                  aria-label={`Delete ${h.title} from the history`}
+                  title="Delete from the history (a saved file and the audio stay)"
+                  onClick={() => setAsking(h.id)}
+                >
+                  <Icon name="close" size={13} />
+                </button>
+              </div>
+            ),
+          )}
         </div>
       )}
     </div>
@@ -290,9 +304,19 @@ export function Toolbar(p: Props) {
     <header className="toolbar" role="toolbar" aria-label="Editing tools">
       <div className="toolbar-row">
       <div className="group">
-        <OpenButton busy={p.busy} recent={p.recent} history={p.history} onMenuOpen={p.onMenuOpen} onOpen={p.onOpen} onOpenRecent={p.onOpenRecent} onOpenHistory={p.onOpenHistory} />
+        <OpenButton busy={p.busy} history={p.history} onMenuOpen={p.onMenuOpen} onOpen={p.onOpen} onNewProject={p.onNewProject} onOpenHistory={p.onOpenHistory} onDeleteHistory={p.onDeleteHistory} />
         <IconButton icon="save" label="Save project" shortcut="Ctrl+S" disabled={!p.hasClips} onClick={p.onSave} text="Save" />
         <IconButton icon="settings" label="Options" onClick={p.onOptions} text="Options" />
+        <button
+          type="button"
+          className="btn icon"
+          aria-pressed={!p.libraryHidden}
+          aria-label="Library panel"
+          title={p.libraryHidden ? "Show the library (Ctrl+B)" : "Hide the library (Ctrl+B)"}
+          onClick={p.onToggleLibrary}
+        >
+          <Icon name="panel" />
+        </button>
       </div>
       <div className="group">
         <IconButton icon="undo" label="Undo" shortcut="Ctrl+Z" disabled={!p.canUndo} onClick={p.onUndo} />

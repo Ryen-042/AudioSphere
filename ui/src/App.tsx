@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { errorMessage, getApi } from "./api.ts";
-import type { Api, HistoryEntry, RecentProject } from "./api.ts";
+import type { Api, HistoryEntry, Prefs } from "./api.ts";
 import { clipsInRange, mergeRun, runOf, timelineDuration } from "./edit.ts";
 import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } from "./format.ts";
 import { Icon } from "./icons.tsx";
@@ -19,8 +19,8 @@ import { OptionsDialog } from "./OptionsDialog.tsx";
 import { SilenceBar, DEFAULT_SILENCE, type SilenceSettings } from "./SilenceBar.tsx";
 import { applyPlan, autoThresholdDb, fromResultTime, planTrim, toResultTime } from "./silence.ts";
 import { SplitDialog } from "./SplitDialog.tsx";
-import { canRedoState, canUndoState, clipsOf, initialState, materializeRange, reducer, removeBlocker } from "./state.ts";
-import { MAX_PPS, MIN_PPS, Timeline } from "./Timeline.tsx";
+import { canGroup, canRedoState, canUndoState, clipsOf, initialState, materializeRange, reducer, removeBlocker } from "./state.ts";
+import { MAX_PPS, MIN_PPS, Timeline, TrackResizer } from "./Timeline.tsx";
 import { Toolbar } from "./Toolbar.tsx";
 import type {
   Clip,
@@ -78,7 +78,10 @@ export function App() {
   // The timeline as last saved or opened; anything else on it is unsaved work.
   const [savedClips, setSavedClips] = useState<Clip[]>([]);
   const [loadToken, setLoadToken] = useState<{ n: number; saved: boolean }>({ n: 0, saved: true });
-  const [recent, setRecent] = useState<RecentProject[]>([]);
+  const [prefs, setPrefs] = useState<Prefs>({ autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null });
+  // sizes while a divider is being dragged (saved when it is let go)
+  const [liveWidth, setLiveWidth] = useState<number | null>(null);
+  const [liveTrack, setLiveTrack] = useState<number | null>(null);
   const [missing, setMissing] = useState<MissingFile[] | null>(null);
   const [format, setFormatState] = useState<Format>("wav");
   const formatChosen = useRef(false); // once the user picks one, imports stop choosing for them
@@ -229,7 +232,7 @@ export function App() {
       if (!alive) return;
       setApi(a);
       a.recovery_info().then((r) => alive && setRecovery(r)).catch(() => {});
-      a.recent_projects().then((r) => alive && setRecent(r)).catch(() => {});
+      a.get_prefs().then((p) => alive && setPrefs(p)).catch(() => {});
       a.hardware().then((h) => alive && setHardware(h)).catch(() => {});
       a.isolation_methods().then((m) => alive && setMethods(m)).catch(() => {});
     });
@@ -559,7 +562,6 @@ export function App() {
       if (!api || clips.length === 0) return;
       const path = await api.save_project(toDto(clips));
       if (path) {
-        void api.recent_projects().then(setRecent).catch(() => {});
         setSavedClips(clips);
         notify("info", `Project saved to ${path}`);
       }
@@ -568,20 +570,12 @@ export function App() {
   const openProject = () =>
     attempt(async () => {
       if (!api) return;
+      await flushAutosave();
       const opened = await api.open_project();
       if (opened) showOpened(opened);
-      void api.recent_projects().then(setRecent).catch(() => {});
     });
 
-  const openRecent = (index: number) =>
-    attempt(async () => {
-      if (!api) return;
-      const opened = await api.open_recent(index);
-      if (opened) showOpened(opened);
-      void api.recent_projects().then(setRecent).catch(() => {});
-    });
-
-  const showOpened = (opened: OpenResult, saved = true) => {
+  const showOpened = (opened: OpenResult) => {
     if ("missing" in opened) {
       setMissing(opened.missing.length > 0 ? opened.missing : null);
       return;
@@ -592,8 +586,10 @@ export function App() {
     peakRequested.current.clear();
     setPeaks({});
     dispatch({ type: "load", sources: opened.sources, clips: opened.clips });
-    setLoadToken((t) => ({ n: t.n + 1, saved }));
+    // what is in the opened project's file is saved; edits that were only autosaved are not
+    setLoadToken((t) => ({ n: t.n + 1, saved: opened.dirty !== true }));
     setFitToken((t) => t + 1);
+    if (opened.note) notify("info", opened.note);
   };
 
   // A project that was just opened is what is saved (a restored copy is not).
@@ -602,50 +598,64 @@ export function App() {
   }, [loadToken]);
 
   const dirty = clips.length > 0 && clips !== savedClips;
-  const wasDirty = useRef(false);
+  // A moment after the last edit the project's entry in the history is updated.
+  const autosaveTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (!api) return;
     void api.set_dirty(dirty).catch(() => {});
-    if (dirty) {
-      wasDirty.current = true;
-      // a moment after the last edit, keep an automatic copy
-      const timer = window.setTimeout(() => void api.autosave(toDto(clips)).catch(() => {}), 1500);
-      return () => window.clearTimeout(timer);
-    }
-    if (wasDirty.current) {
-      wasDirty.current = false;
-      // saved, replaced or emptied: its copy stays in the history but is no longer offered at start-up
-      void api.end_session().catch(() => {});
-    }
-  }, [api, dirty, clips]);
+    if (!dirty || !prefs.autosave) return;
+    autosaveTimer.current = window.setTimeout(() => void api.autosave(toDto(clips)).catch(() => {}), 1000);
+    return () => window.clearTimeout(autosaveTimer.current);
+  }, [api, dirty, clips, prefs.autosave]);
+  /** Writes pending edits now: before another project is opened, so they go to the right entry. */
+  const flushAutosave = async () => {
+    window.clearTimeout(autosaveTimer.current);
+    if (api && dirty && prefs.autosave) await api.autosave(toDto(clips));
+  };
 
   const restoreRecovery = () =>
     attempt(async () => {
       setRecovery(null);
       if (!api || !recovery) return;
-      const opened = await api.restore_history(recovery.id);
-      if (opened) showOpened(opened, false);
+      const opened = await api.open_history(recovery.id);
+      if (opened) showOpened(opened);
     });
-  const discardRecovery = () => {
-    if (recovery) void api?.delete_history(recovery.id).catch(() => {});
-    setRecovery(null);
-  };
-  const refreshMenus = () => {
-    void api?.recent_projects().then(setRecent).catch(() => {});
-    void api?.history().then(setHistory).catch(() => {});
-  };
+  const refreshMenus = () => void api?.history().then(setHistory).catch(() => {});
   const openHistory = (id: string) =>
     attempt(async () => {
       if (!api) return;
-      const opened = await api.restore_history(id);
-      if (opened) showOpened(opened, false);
+      await flushAutosave();
+      const opened = await api.open_history(id);
+      if (opened) showOpened(opened);
+    });
+  const deleteHistory = (id: string) =>
+    attempt(async () => {
+      if (!api) return;
+      await api.delete_history(id);
+      setHistory(await api.history());
+    });
+  const newProject = () =>
+    attempt(async () => {
+      if (!api) return;
+      await flushAutosave();
+      if (await api.new_project()) showOpened({ sources: [], clips: [] });
     });
   const restartApp = () =>
     attempt(async () => {
       if (!api) return;
-      if (dirty) await api.autosave(toDto(clips)); // brought back by the start-up offer
+      await flushAutosave(); // the project carries on in its entry
       await api.restart_app();
     });
+
+  /** Changes preferences at once and saves them (the engine checks the values). */
+  const updatePrefs = (changes: Partial<Prefs>) => {
+    setPrefs((p) => ({ ...p, ...changes }));
+    void api?.set_prefs(changes).then(setPrefs).catch((error) => {
+      notify("error", errorMessage(error));
+      void api?.get_prefs().then(setPrefs).catch(() => {});
+    });
+  };
+  const toggleLibrary = () => updatePrefs({ libraryHidden: !prefs.libraryHidden });
 
   const locateMissing = (id: string) =>
     attempt(async () => {
@@ -714,6 +724,7 @@ export function App() {
     open: () => (job ? undefined : openProject()),
     faster: (up: boolean) => setSpeed((s) => stepSpeed(s, up ? 1 : -1)),
     // Space plays whatever the person is working with: the synced waveforms, else the timeline
+    toggleLibrary,
     space: () => (syncOn ? playSynced() : actionsRef.current.play()),
     play: () => {
       audition.stop();
@@ -749,6 +760,7 @@ export function App() {
       if (mod && key === "y") return void (e.preventDefault(), a.redo());
       if (mod && key === "s") return void (e.preventDefault(), a.save());
       if (mod && key === "o") return void (e.preventDefault(), a.open());
+      if (mod && key === "b") return void (e.preventDefault(), a.toggleLibrary());
       if (mod && key === "c") return void (e.preventDefault(), a.copy());
       if (mod && key === "x") return void (e.preventDefault(), a.cut());
       if (mod && key === "v") return void (e.preventDefault(), a.paste());
@@ -791,7 +803,10 @@ export function App() {
   const busy = job !== null;
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      style={{ gridTemplateColumns: prefs.libraryHidden ? "0 1fr" : `${liveWidth ?? prefs.libraryWidth}px 1fr` }}
+    >
       <Toolbar
         playing={player.playing}
         canPlay={clips.length > 0}
@@ -839,17 +854,35 @@ export function App() {
         onExport={exportAudio}
         onSave={saveProject}
         onOpen={openProject}
-        recent={recent}
         history={history}
         onMenuOpen={refreshMenus}
-        onOpenRecent={openRecent}
+        onNewProject={newProject}
         onOpenHistory={openHistory}
+        onDeleteHistory={deleteHistory}
+        libraryHidden={prefs.libraryHidden}
+        onToggleLibrary={toggleLibrary}
         onOptions={() => setOptionsOpen(true)}
         trimming={silence !== null}
         canTrim={clips.length > 0 && job === null}
         onTrim={() => setSilence((open) => (open ? null : DEFAULT_SILENCE))}
       />
       <Library
+        hidden={prefs.libraryHidden}
+        width={liveWidth ?? prefs.libraryWidth}
+        onResize={setLiveWidth}
+        onResized={(width) => {
+          setLiveWidth(null);
+          updatePrefs({ libraryWidth: width });
+        }}
+        onHide={toggleLibrary}
+        onGroup={(id, parent) =>
+          attempt(async () => {
+            if (!api) return;
+            await api.set_group(id, parent);
+            dispatch({ type: "setGroup", id, parent });
+          })
+        }
+        canGroupUnder={(id, parent) => canGroup(state, id, parent)}
         sources={sourceList}
         busy={busy}
         onImport={importAudio}
@@ -903,6 +936,15 @@ export function App() {
           cuts={cuts}
           showOriginal={showOriginal && canCompare}
           onRange={(start, end) => dispatch({ type: "setRange", start, end })}
+          trackHeight={liveTrack ?? prefs.trackHeight}
+        />
+        <TrackResizer
+          onResize={setLiveTrack}
+          onResized={(height) => {
+            setLiveTrack(null);
+            updatePrefs({ trackHeight: height });
+          }}
+          onReset={() => updatePrefs({ trackHeight: null })}
         />
         {layerList.length > 0 && (
           <WaveViewer
@@ -960,6 +1002,8 @@ export function App() {
           job={job}
           onInstall={installGpu}
           onRestart={restartApp}
+          prefs={prefs}
+          onPrefs={updatePrefs}
           onCancelJob={cancelJob}
           onClose={() => setOptionsOpen(false)}
         />
@@ -994,7 +1038,7 @@ export function App() {
           Drop audio files to import them
         </div>
       )}
-      {recovery && <RecoveryDialog entry={recovery} onRestore={restoreRecovery} onDiscard={discardRecovery} />}
+      {recovery && <RecoveryDialog entry={recovery} onRestore={restoreRecovery} onDismiss={() => setRecovery(null)} />}
       {missing && (
         <Relink missing={missing} busy={false} onLocate={locateMissing} onCancel={() => setMissing(null)} />
       )}

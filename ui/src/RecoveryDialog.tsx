@@ -5,29 +5,29 @@ import { formatWhen } from "./format.ts";
 interface Props {
   entry: HistoryEntry;
   onRestore(): void;
-  onDiscard(): void;
+  onDismiss(): void;
 }
 
 /** Offered at start-up when AudioSphere closed with edits that were never saved. */
-export function RecoveryDialog({ entry, onRestore, onDiscard }: Props) {
+export function RecoveryDialog({ entry, onRestore, onDismiss }: Props) {
   const first = useRef<HTMLButtonElement>(null);
   useEffect(() => first.current?.focus(), []);
   return (
     <div className="scrim">
       <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="recovery-title">
-        <h2 id="recovery-title">Restore your unsaved work?</h2>
+        <h2 id="recovery-title">Carry on with your unsaved work?</h2>
         <p>
-          AudioSphere closed with changes that were not saved in a project: <b>{entry.title}</b>, last edited{" "}
-          <b>{formatWhen(entry.modified)}</b>.
+          AudioSphere closed with changes to <b>{entry.title}</b> that were not saved to a project file. It was last
+          edited <b>{formatWhen(entry.modified)}</b>.
         </p>
-        <p className="muted">Restoring keeps this copy in the history (Open menu), so nothing is overwritten.</p>
+        <p className="muted">It stays in the history (the Open menu's arrow), so you can open it later.</p>
         <div className="dialog-actions">
           <span className="spacer" />
-          <button type="button" className="btn" onClick={onDiscard}>
-            Delete it
+          <button type="button" className="btn" onClick={onDismiss}>
+            Not now
           </button>
           <button type="button" className="btn primary" ref={first} onClick={onRestore}>
-            Restore
+            Open it
           </button>
         </div>
       </div>

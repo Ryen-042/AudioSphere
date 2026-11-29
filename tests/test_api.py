@@ -666,52 +666,149 @@ def test_a_file_can_be_removed_from_the_library_unless_others_come_from_it(api, 
         api.remove_source(imported["id"])
 
 
-def test_every_session_keeps_its_own_automatic_copy(api, imported):
+def fresh_api():
+    return Api(isolator=FakeIsolator())
+
+
+def test_a_history_entry_is_a_project_that_keeps_updating(api, imported):
     assert api.history() == [] and api.recovery_info() is None
     api.autosave([full_clip(imported)])
-    api.autosave([full_clip(imported), full_clip(imported)])  # same session: replaced
+    api.autosave([full_clip(imported), full_clip(imported)])  # same project: updated, not added
     [entry] = api.history()
-    assert entry["title"] == "talk.wav" and entry["modified"] > 0 and not entry["clean"]
-    assert api.recovery_info()["id"] == entry["id"]
+    assert entry["title"] == "talk.wav" and entry["modified"] > 0 and entry["dirty"] and not entry["saved"]
 
-    api.end_session()  # saved or replaced: kept, but no longer offered
-    assert api.recovery_info() is None and api.history()[0]["clean"]
-    api.autosave([full_clip(imported)])  # a new session never overwrites the old copy
-    assert len(api.history()) == 2
+    for expected in (2, 1, 1):  # opening it again and again never adds entries
+        again = fresh_api()
+        opened = again.open_history(entry["id"])
+        assert len(opened["clips"]) == expected and opened["dirty"] is True
+        again.autosave(opened["clips"][:1])
+        assert [e["id"] for e in again.history()] == [entry["id"]]
+    assert len(fresh_api().open_history(entry["id"])["clips"]) == 1  # the edits went into that entry
 
 
-def test_restoring_a_copy_leaves_it_in_the_history(api, imported):
+def test_a_new_project_gets_its_own_entry(api, imported, make_source):
+    api.autosave([full_clip(imported)])
+    assert api.new_project() is True
+    assert api._sources == {} and api._dirty is False
+    other = api._import_paths([make_source(ramp(1.0), name="other.wav").path])["sources"][0]
+    api.autosave([full_clip(other)])
+    assert [e["title"] for e in api.history()] == ["other.wav", "talk.wav"]
+
+
+def test_saving_links_the_file_to_the_entry_and_reopening_continues_it(api, imported, tmp_path):
+    path = str(tmp_path / "episode.asproj")
+    api._attach(Dialogs(path))
+    api.autosave([full_clip(imported)])
+    api.save_project([full_clip(imported)])
+    [entry] = api.history()  # saving did not add an entry
+    assert entry["saved"] and entry["file"] == "episode" and not entry["dirty"]
+
+    again = fresh_api()
+    again._attach(Dialogs(path))
+    opened = again.open_project()
+    assert opened["dirty"] is False and "note" not in opened
+    again.autosave(opened["clips"] + opened["clips"])  # editing continues the same entry
+    assert [e["id"] for e in again.history()] == [entry["id"]]
+    assert again.history()[0]["dirty"] and again.history()[0]["file"] == "episode"
+
+
+def test_a_saved_file_with_newer_autosaved_edits_opens_those(api, imported, tmp_path):
+    path = str(tmp_path / "episode.asproj")
+    api._attach(Dialogs(path))
+    api.save_project([full_clip(imported)])
+    api.autosave([full_clip(imported), full_clip(imported)])  # edited after saving
+    again = fresh_api()
+    again._attach(Dialogs(path))
+    opened = again.open_project()
+    assert len(opened["clips"]) == 2 and opened["dirty"] is True and "newer" in opened["note"]
+    assert len(again.history()) == 1
+
+
+def test_a_saved_project_without_an_entry_gets_one_when_opened(api, imported, tmp_path):
+    path = str(tmp_path / "plain.asproj")
+    api._write_project([full_clip(imported)], path)
+    again = fresh_api()
+    again._attach(Dialogs(path))
+    opened = again.open_project()
+    assert opened["dirty"] is False
+    assert [(e["title"], e["file"]) for e in again.history()] == [("talk.wav", "plain")]
+
+
+def test_unsaved_work_is_offered_once_at_start_up(api, imported, tmp_path):
     api.autosave([full_clip(imported)])
     [entry] = api.history()
-    fresh = Api(isolator=FakeIsolator())
-    restored = fresh.restore_history(entry["id"])
-    assert len(restored["clips"]) == 1 and restored["sources"][0]["name"] == "talk.wav"
-    assert fresh.recovery_info() is None  # handled
-    assert [e["id"] for e in fresh.history()] == [entry["id"]]  # still listed
-    fresh.autosave(restored["clips"])  # further edits are a different entry
-    assert len(fresh.history()) == 2
-    fresh.delete_history(entry["id"])
-    fresh.delete_history(entry["id"])  # already gone: not an error
-    assert len(fresh.history()) == 1
+    first = fresh_api().recovery_info()
+    assert first["id"] == entry["id"] and "offered" not in first
+    assert fresh_api().recovery_info() is None  # already offered
+    api.autosave([full_clip(imported)])  # edited again: offered again next time
+    assert fresh_api().recovery_info()["id"] == entry["id"]
+    api._attach(Dialogs(str(tmp_path / "x.asproj")))
+    api.save_project([full_clip(imported)])  # saved: nothing unsaved to offer
+    assert fresh_api().recovery_info() is None
+
+
+def test_the_history_keeps_only_the_newest_projects(api, imported, make_source):
+    api.set_prefs({"historyLimit": 5})
+    for number in range(7):
+        api.new_project()
+        api._import_paths([make_source(ramp(0.5), name=f"n{number}.wav").path])
+        api.autosave([full_clip(api._info(next(iter(api._sources.values()))))])
+        time.sleep(0.02)
+    assert [e["title"] for e in api.history()] == [f"n{n}.wav" for n in (6, 5, 4, 3, 2)]
+
+
+def test_entries_can_be_deleted_one_at_a_time_or_all(api, imported):
+    api.autosave([full_clip(imported)])
+    [entry] = api.history()
+    api.delete_history(entry["id"])
+    api.delete_history(entry["id"])  # already gone: not an error
+    assert api.history() == []
+    api.autosave([full_clip(imported)])  # the project carries on in a new entry
+    assert len(api.history()) == 1
+    api.clear_history()
+    assert api.history() == []
     for bad in ("../x", "", None, "20260101-000000-zzzzzz"):
         with pytest.raises(ValueError):
-            fresh.restore_history(bad)
+            api.open_history(bad)
 
 
-def test_the_history_keeps_only_the_newest_copies(api, imported, monkeypatch):
-    from audiosphere import api as api_module
-    monkeypatch.setattr(api_module, "_MAX_HISTORY", 3)
-    for _ in range(5):
-        api.autosave([full_clip(imported)])
-        api.end_session()
-        time.sleep(0.02)
-    assert len(api.history()) == 3
+def test_autosave_can_be_switched_off(api, imported):
+    asked = []
+
+    class Window:
+        def create_confirmation_dialog(self, title, message):
+            asked.append(title)
+            return False
+
+    api._attach(Window())
+    api.set_dirty(True)
+    assert api._on_closing() is True and asked == []  # autosave keeps the work: no question
+    api.set_prefs({"autosave": False})
+    api.autosave([full_clip(imported)])
+    assert api.history() == []  # nothing is written
+    assert api._on_closing() is False and asked == ["Unsaved changes"]  # the work would be lost: asks
+    assert api.open_project() is None  # declined: the file dialog is never reached
+    api.set_dirty(False)
+    assert api._on_closing() is True
 
 
 def test_the_old_single_recovery_file_becomes_a_history_entry(api, imported):
     from audiosphere.paths import recovery_file
-    api._write_project([full_clip(imported)], str(recovery_file()), title="talk.wav", clean=False)
-    assert [e["title"] for e in api.history()] == ["talk.wav"] and not recovery_file().exists()
+    document = api._document([full_clip(imported)], api._sources_snapshot(), title="talk.wav", clean=False)
+    recovery_file().write_text(json.dumps(document), encoding="utf-8")
+    [entry] = api.history()
+    assert entry["title"] == "talk.wav" and entry["dirty"] and not recovery_file().exists()
+
+
+def test_preferences_have_defaults_and_refuse_bad_values(api):
+    assert api.get_prefs() == {"autosave": True, "historyLimit": 20, "libraryWidth": 320,
+                               "libraryHidden": False, "trackHeight": None}
+    assert api.set_prefs({"libraryWidth": 400, "trackHeight": 250})["libraryWidth"] == 400
+    assert api.set_prefs({"trackHeight": None})["trackHeight"] is None
+    for bad in ({"libraryWidth": 10}, {"autosave": "yes"}, {"nope": 1}, {"historyLimit": True}, "x"):
+        with pytest.raises(ValueError):
+            api.set_prefs(bad)
+    assert api.get_prefs()["libraryWidth"] == 400  # a refused request changes nothing
 
 
 def test_files_made_by_isolate_remember_what_they_came_from(api, imported, tmp_path):
@@ -725,36 +822,21 @@ def test_files_made_by_isolate_remember_what_they_came_from(api, imported, tmp_p
     assert made["talk.wav (background)"] == imported["id"]
 
 
-def test_unsaved_edits_are_asked_about_only_when_there_are_some(api):
-    asked = []
-
-    class Window:
-        def create_confirmation_dialog(self, title, message):
-            asked.append(title)
-            return False
-
-    api._attach(Window())
-    assert api._on_closing() is True and asked == []  # nothing unsaved: closes
-    api.set_dirty(True)
-    assert api._on_closing() is False and asked == ["Unsaved changes"]  # declined: stays open
-    assert api.open_project() is None  # declined: nothing is asked of the file dialog
-
-
-def test_recent_projects_are_remembered_newest_first(api, imported, tmp_path, monkeypatch):
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
-    assert api.recent_projects() == []
-    first, second = str(tmp_path / "first.asproj"), str(tmp_path / "second.asproj")
-    for path in (first, second):
-        api._write_project([full_clip(imported)], path)
-        api._remember(path)
-    api._remember(first)  # used again: moves to the top, no duplicate
-    assert [r["name"] for r in api.recent_projects()] == ["first", "second"]
-    assert all(r["modified"] > 0 for r in api.recent_projects())
-    opened = api.open_recent(1)
-    assert len(opened["clips"]) == 1
-    assert [r["name"] for r in api.recent_projects()] == ["second", "first"]
-    os.unlink(first)
-    assert [r["name"] for r in api.recent_projects()] == ["second"]  # gone files drop out
-    for bad in (5, -1, True, "0"):
-        with pytest.raises(ValueError):
-            api.open_recent(bad)
+def test_files_can_be_grouped_and_ungrouped_without_leaving_the_library(api, imported, make_source):
+    other = api._import_paths([make_source(ramp(1.0), name="other.wav").path])["sources"][0]
+    third = api._import_paths([make_source(ramp(1.0), name="third.wav").path])["sources"][0]
+    api.set_group(other["id"], imported["id"])
+    api.set_group(third["id"], other["id"])
+    assert api._info(api._source(other["id"]))["madeFrom"] == imported["id"]
+    with pytest.raises(ValueError, match="own members"):
+        api.set_group(imported["id"], third["id"])  # would make a loop
+    with pytest.raises(ValueError, match="own members"):
+        api.set_group(imported["id"], imported["id"])
+    with pytest.raises(ValueError, match="Unknown"):
+        api.set_group(other["id"], "s99")
+    api.set_group(other["id"], None)
+    assert api._info(api._source(other["id"]))["madeFrom"] is None
+    assert api._source(other["id"])  # still in the library
+    api.set_group(other["id"], imported["id"])
+    api.remove_source(imported["id"])  # the group's parent goes: its members stand alone
+    assert api._info(api._source(other["id"]))["madeFrom"] is None

@@ -21,7 +21,7 @@ import {
 import { parseTimestamps, estimateBytes, formatBytes, formatDuration, formatEta, formatOfName, formatTime, plainDuration, stepSpeed, tickInterval, tickLabel } from "./format.ts";
 import { LAYER_COLORS, defaultOffset, layerAxis, nextLayerColor } from "./waveform.ts";
 import { canRedo, canUndo, commit, createHistory, MAX_UNDO, redo, undo } from "./history.ts";
-import { initialState, materializeRange, reducer, clipsOf, removeBlocker, targetClips } from "./state.ts";
+import { canGroup, initialState, materializeRange, reducer, clipsOf, removeBlocker, targetClips } from "./state.ts";
 import type { Action, State } from "./state.ts";
 import type { Clip, Source } from "./types.ts";
 import { peakRange } from "./waveform.ts";
@@ -506,4 +506,19 @@ test("removing a library file needs it unused, and undo never brings its clips b
   s = run(s, { type: "undo" }, { type: "undo" });
   assert.equal(clipsOf(s).some((c) => c.source === "s1"), false);
   assert.equal(removeBlocker(s, "s2") !== null, true); // s3 was made from s2
+});
+
+test("files can be grouped and ungrouped, never under their own members, and a removed group frees its members", () => {
+  let s = run(initialState, { type: "sourcesAdded", sources: [src("s1", 4), src("s2", 4), src("s3", 4)] });
+  s = run(s, { type: "setGroup", id: "s2", parent: "s1" }, { type: "setGroup", id: "s3", parent: "s2" });
+  assert.equal(s.sources.s2!.madeFrom, "s1");
+  assert.equal(canGroup(s, "s1", "s3"), false); // s3 is inside s1's group
+  assert.equal(canGroup(s, "s1", "s1"), false);
+  assert.equal(canGroup(s, "s3", "s1"), true);
+  assert.equal(run(s, { type: "setGroup", id: "s1", parent: "s3" }).sources.s1!.madeFrom ?? null, null); // refused
+  s = run(s, { type: "setGroup", id: "s2", parent: null });
+  assert.equal(s.sources.s2!.madeFrom, null);
+  s = run(s, { type: "setGroup", id: "s2", parent: "s1" }, { type: "removeSource", id: "s1" });
+  assert.equal(s.sources.s2!.madeFrom, null); // its group is gone
+  assert.equal(s.sources.s3!.madeFrom, "s2"); // the rest of the tree is kept
 });

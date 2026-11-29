@@ -8,7 +8,8 @@ import type { Clip, Range, Source } from "./types.ts";
 
 const RULER_H = 30;
 const MIN_TRACK_H = 110;
-const MAX_TRACK_H = 600;
+const MAX_TRACK_H = 700;
+const SCROLLBAR_H = 16; // room for the horizontal scrollbar under the waveform
 export const MIN_PPS = 1;
 export const MAX_PPS = 4000;
 
@@ -33,6 +34,8 @@ interface Props {
   /** Stretches (timeline seconds) a pending edit would remove, shaded on the waveform. */
   cuts: Range[];
   onRange(start: number, end: number): void;
+  /** Height in px of the waveform, or null to fill the space the window leaves. */
+  trackHeight?: number | null;
   onTrim(id: string, edge: TrimEdge, value: number): void;
 }
 
@@ -43,7 +46,7 @@ export function Timeline(p: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [view, setView] = useState({ width: 800, left: 0, height: 0 });
   // the waveform fills the height the timeline is given (see .timeline in the stylesheet)
-  const trackH = Math.min(MAX_TRACK_H, Math.max(MIN_TRACK_H, view.height - RULER_H - 16));
+  const trackH = Math.min(MAX_TRACK_H, Math.max(MIN_TRACK_H, p.trackHeight ?? view.height - RULER_H - SCROLLBAR_H));
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const dragId = useRef<string | null>(null);
   // Dragging on the waveform highlights a range (kept in the app state once released).
@@ -291,6 +294,7 @@ export function Timeline(p: Props) {
   return (
     <div
       className="timeline"
+      style={p.trackHeight ? { flex: "0 0 auto", height: trackH + RULER_H + SCROLLBAR_H, maxHeight: "none" } : undefined}
       ref={scrollRef}
       onScroll={(e) => {
         const left = e.currentTarget.scrollLeft; // read now: currentTarget is null once React finishes dispatch
@@ -438,5 +442,49 @@ export function Timeline(p: Props) {
         </div>
       </div>
     </div>
+  );
+}
+
+/** The handle under the timeline: drag to set the waveform's height, double-click for automatic. */
+export function TrackResizer({ onResize, onResized, onReset }: {
+  onResize(height: number): void;
+  onResized(height: number): void;
+  onReset(): void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ y: number; track: number; last: number } | null>(null);
+  const timelineOf = () => ref.current?.previousElementSibling as HTMLElement | null;
+  const clamp = (value: number) => Math.round(Math.min(MAX_TRACK_H, Math.max(MIN_TRACK_H, value)));
+  const currentTrack = () => (timelineOf()?.clientHeight ?? 0) - RULER_H - SCROLLBAR_H;
+
+  return (
+    <div
+      ref={ref}
+      className="track-resizer"
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="Waveform height. Drag, or use the up and down arrow keys. Double-click for automatic."
+      tabIndex={0}
+      title="Drag to change the waveform height (double-click: automatic)"
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { y: e.clientY, track: currentTrack(), last: currentTrack() };
+      }}
+      onPointerMove={(e) => {
+        if (!drag.current) return;
+        drag.current.last = clamp(drag.current.track + e.clientY - drag.current.y);
+        onResize(drag.current.last);
+      }}
+      onPointerUp={() => {
+        if (drag.current) onResized(drag.current.last);
+        drag.current = null;
+      }}
+      onDoubleClick={onReset}
+      onKeyDown={(e) => {
+        if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+        e.preventDefault();
+        onResized(clamp(currentTrack() + (e.key === "ArrowDown" ? 24 : -24)));
+      }}
+    />
   );
 }

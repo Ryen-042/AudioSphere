@@ -38,6 +38,7 @@ export interface State {
 export type Action =
   | { type: "sourcesAdded"; sources: Source[] }
   | { type: "removeSource"; id: string }
+  | { type: "setGroup"; id: string; parent: string | null }
   | { type: "insert"; sourceId: string }
   | { type: "split" }
   | { type: "delete" }
@@ -95,6 +96,17 @@ export function removeBlocker(state: State, id: string): string | null {
   const derived = Object.values(state.sources).find((s) => s.origin === id);
   if (derived) return `"${derived.name}" was made from it. Remove that file first.`;
   return null;
+}
+
+/** Whether `id` may be put under `parent`: not under itself or one of its own members. */
+export function canGroup(state: State, id: string, parent: string): boolean {
+  if (!(parent in state.sources) || !(id in state.sources)) return false;
+  for (let at: string | null | undefined = parent, hops = 0; at && hops < 1000; hops++) {
+    if (at === id) return false;
+    const source: Source | undefined = state.sources[at];
+    at = source?.madeFrom ?? null;
+  }
+  return true;
 }
 
 const canRemoveSource = (state: State, id: string) => id in state.sources && removeBlocker(state, id) === null;
@@ -168,7 +180,11 @@ function step(state: State, action: Action): State {
     case "removeSource": {
       // only a file nothing uses: not on the timeline, not the original of another file
       if (!canRemoveSource(state, action.id)) return state;
-      const { [action.id]: _removed, ...sources } = state.sources;
+      const { [action.id]: _removed, ...rest } = state.sources;
+      // its group is gone: the files that were in it stand alone
+      const sources = Object.fromEntries(
+        Object.entries(rest).map(([id, s]) => [id, s.madeFrom === action.id ? { ...s, madeFrom: null } : s]),
+      );
       const without = (list: readonly Clip[]) => list.filter((c) => c.source !== action.id);
       return {
         ...state,
@@ -182,6 +198,13 @@ function step(state: State, action: Action): State {
         },
         clipboard: state.clipboard.filter((c) => c.source !== action.id),
       };
+    }
+
+    case "setGroup": {
+      const source = state.sources[action.id];
+      if (!source || source.madeFrom === action.parent) return state;
+      if (action.parent !== null && !canGroup(state, action.id, action.parent)) return state;
+      return { ...state, sources: { ...state.sources, [action.id]: { ...source, madeFrom: action.parent } } };
     }
 
     case "insert": {

@@ -31,6 +31,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from audiosphere import paths
+from audiosphere.prefs import load_settings, save_settings  # noqa: F401  (also used by callers of gpu)
 
 RUNTIME = "torch-2.15.0-cu132"  # the folder the CUDA files are unpacked into
 MIN_CUDA = (13, 2)  # the driver must support at least this CUDA version
@@ -86,22 +87,6 @@ def _ready(root: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) and data.get("ok") is True else None
-
-
-def load_settings() -> dict[str, Any]:
-    try:
-        data = json.loads(paths.settings_file().read_text("utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def save_settings(**changes: Any) -> None:
-    settings = {**load_settings(), **changes}
-    target = paths.settings_file()
-    temporary = target.with_name(target.name + ".part")
-    temporary.write_text(json.dumps(settings, indent=2), "utf-8")
-    temporary.replace(target)
 
 
 def activate(force: bool = False, root: Path | None = None) -> bool:

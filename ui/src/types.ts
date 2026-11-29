@@ -54,7 +54,9 @@ export interface MissingFile {
 }
 
 /** What opening a project yields: the project, or the files it still needs. */
-export type OpenResult = { sources: Source[]; clips: ClipDto[] } | { missing: MissingFile[] };
+export type OpenResult =
+  | { sources: Source[]; clips: ClipDto[]; /** edits not in a saved file */ dirty?: boolean; /** something to tell the person */ note?: string }
+  | { missing: MissingFile[] };
 
 /** What the engine reports after files were dropped on the window. */
 export interface DropDetail {

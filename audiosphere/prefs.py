@@ -1,0 +1,71 @@
+"""The person's settings file (``settings.json`` in the data folder).
+
+It also holds what other parts keep there (``useGpu``). The preferences the UI may
+read and change are listed in ``PREFS``: each has a default and a check, so a
+damaged file or a bad request never gets a wrong value into the app.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Callable
+
+from audiosphere import paths
+
+
+def load_settings() -> dict[str, Any]:
+    try:
+        data = json.loads(paths.settings_file().read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(**changes: Any) -> None:
+    settings = {**load_settings(), **changes}
+    target = paths.settings_file()
+    temporary = target.with_name(target.name + ".part")
+    temporary.write_text(json.dumps(settings, indent=2), "utf-8")
+    temporary.replace(target)
+
+
+def _flag(value: Any) -> bool:
+    return isinstance(value, bool)
+
+
+def _whole(low: int, high: int, nullable: bool = False) -> Callable[[Any], bool]:
+    def check(value: Any) -> bool:
+        if value is None:
+            return nullable
+        return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+    return check
+
+
+# name -> (default, check)
+PREFS: dict[str, tuple[Any, Callable[[Any], bool]]] = {
+    "autosave": (True, _flag),                    # keep autosaved projects (the history)
+    "historyLimit": (20, _whole(5, 100)),         # how many autosaved projects are kept
+    "libraryWidth": (320, _whole(220, 700)),      # px
+    "libraryHidden": (False, _flag),
+    "trackHeight": (None, _whole(110, 700, True)),  # px of the main waveform; None = fill the space
+}
+
+
+def get_prefs() -> dict[str, Any]:
+    saved = load_settings()
+    return {name: saved[name] if name in saved and check(saved[name]) else default
+            for name, (default, check) in PREFS.items()}
+
+
+def set_prefs(changes: Any) -> dict[str, Any]:
+    """Saves the given preferences (all or none) and returns every preference."""
+    if not isinstance(changes, dict):
+        raise ValueError("Preferences must be an object.")
+    for name, value in changes.items():
+        if name not in PREFS:
+            raise ValueError(f"Unknown preference {name!r}.")
+        if not PREFS[name][1](value):
+            raise ValueError(f"Invalid value for {name!r}.")
+    if changes:
+        save_settings(**changes)
+    return get_prefs()

@@ -1,5 +1,5 @@
 /** Dev-only stand-in for the engine, so the UI can be run in a plain browser. */
-import type { Api } from "./api.ts";
+import type { Api, Prefs } from "./api.ts";
 import type { ClipDto, GpuStatus, Hardware, IsolationMethod, JobState, Source } from "./types.ts";
 
 let nextSource = 1;
@@ -43,6 +43,7 @@ const gpuState = (): GpuStatus => ({
   ],
   downloadMb: gpuInstalled ? 0 : 2300, neededMb: gpuInstalled ? 3100 : 5400, installedMb: 3100, freeMb: 30000,
 });
+const prefs: Prefs = { autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null };
 const outputsOf = (method: string) => methods.find((m) => m.id === method)?.outputs ?? methods[0]!.outputs;
 
 function makeSource(name: string, duration: number, channels = 2, origin: string | null = null, generated = false, madeFrom: string | null = origin): Source {
@@ -157,17 +158,23 @@ export const mockApi: Api = {
   autosave: () => delay(undefined),
   recovery_info: () => delay(null),
   history: () => delay([
-    { id: "20261129-101500-aaaaaa", title: "interview.wav", modified: Date.now() / 1000 - 3600, clean: false },
-    { id: "20261128-170000-bbbbbb", title: "intro-music.mp3", modified: Date.now() / 1000 - 90000, clean: true },
+    { id: "20261129-101500-aaaaaa", title: "Shakira, Burna Boy - Dai Dai (Official Video).mp3", modified: Date.now() / 1000 - 3600, dirty: true, saved: false, file: null },
+    { id: "20261128-170000-bbbbbb", title: "interview.wav", modified: Date.now() / 1000 - 90000, dirty: false, saved: true, file: "Episode 12" },
   ]),
-  restore_history: () => delay(null),
+  open_history: () => delay(null),
   delete_history: () => delay(undefined),
-  end_session: () => delay(undefined),
-  recent_projects: () => delay([
-    { name: "Episode 12", folder: "C:\\Projects", modified: Date.now() / 1000 - 7200 },
-    { name: "Interview cut", folder: "C:\\Projects", modified: Date.now() / 1000 - 200000 },
-  ]),
-  open_recent: () => delay(null),
+  clear_history: () => delay(undefined),
+  new_project: () => delay(true),
+  get_prefs: () => delay({ ...prefs }),
+  set_prefs(changes) {
+    Object.assign(prefs, changes);
+    return delay({ ...prefs });
+  },
+  set_group(sourceId, parentId) {
+    const source = sources.get(sourceId);
+    if (source) source.madeFrom = parentId;
+    return delay(undefined);
+  },
 
   models_folder: () => delay("C:\\AudioSphere\\models\\separation"),
   open_models_folder: () => delay(undefined),
