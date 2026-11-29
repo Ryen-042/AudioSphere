@@ -9,6 +9,8 @@ export interface Source {
   origin: string | null;
   /** The file Isolate made this from (a voice and its background both have one); used to group the library. */
   madeFrom?: string | null;
+  /** What an imported file's title and artist say ("Title — Artist"), if it has any. */
+  details?: string | null;
   /** For an isolated part: seconds into the origin where this file starts (0 if it is the whole file). */
   originOffset?: number;
   /** Made by AudioSphere (isolation output) rather than imported. */
@@ -64,6 +66,15 @@ export const META_FIELDS = [
   { key: "comment", label: "Comment" },
 ] as const;
 export type MetaKey = (typeof META_FIELDS)[number]["key"];
+
+/** The details written in an imported file, and whether they can be changed in the file. */
+export interface FileDetailsInfo {
+  name: string;
+  fields: Record<MetaKey, string>;
+  cover: string | null;
+  writable: boolean;
+  reason: string | null;
+}
 
 export interface Metadata {
   fields: Record<MetaKey, string>;

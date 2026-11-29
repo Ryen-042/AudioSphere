@@ -6,7 +6,8 @@ import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } f
 import { Icon } from "./icons.tsx";
 import { TasksBar } from "./TasksBar.tsx";
 import { taskBlocker, useTasks } from "./tasks.ts";
-import { DetailsDialog } from "./DetailsDialog.tsx";
+import { DetailsDialog, TakeFrom } from "./DetailsDialog.tsx";
+import { FileDetails } from "./FileDetails.tsx";
 import { ExportDialog, type ExportScope } from "./ExportDialog.tsx";
 import { DEFAULT_EXPORT, LOSSY, exportOptions, prefsFromSettings, settingsFromPrefs } from "./exportSettings.ts";
 import { Library } from "./Library.tsx";
@@ -105,6 +106,7 @@ export function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [metadata, setMetadata] = useState<Metadata>(NO_METADATA);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [fileDetailsFor, setFileDetailsFor] = useState<string | null>(null); // an imported file whose own details are open
   const [metaDirty, setMetaDirty] = useState(false); // the details were edited since the project was saved or opened
   const [exportPresets, setExportPresets] = useState<ExportPreset[]>([]);
   const [reading, setReading] = useState<{ clips: Clip[]; value: LoudnessReading } | null>(null);
@@ -780,6 +782,9 @@ export function App() {
     });
   };
 
+  const closeDetails = useCallback(() => setDetailsOpen(false), []);
+  const closeFileDetails = useCallback(() => setFileDetailsFor(null), []);
+
   /** Runs a change of the details and shows the result; the project then has unsaved changes. */
   const changeDetails = (change: (api: Api) => Promise<Metadata>) =>
     attempt(async () => {
@@ -996,6 +1001,7 @@ export function App() {
         onZoom={zoom}
         onFit={() => setFitToken((t) => t + 1)}
         onExport={() => setExportOpen(true)}
+        onDetails={() => setDetailsOpen(true)}
         onSave={saveProject}
         onOpen={openProject}
         history={history}
@@ -1019,6 +1025,7 @@ export function App() {
           updatePrefs({ libraryWidth: width });
         }}
         onHide={toggleLibrary}
+        onDetails={setFileDetailsFor}
         onGroup={(id, parent) =>
           attempt(async () => {
             if (!api) return;
@@ -1207,13 +1214,60 @@ export function App() {
       )}
       {detailsOpen && (
         <DetailsDialog
-          metadata={metadata}
-          sources={sourceList}
-          onSave={(fields) => changeDetails((a) => a.set_metadata(fields))}
+          heading="Details for the exported file"
+          intro={
+            <>
+              Written into the file by Export (title, artist and so on show up in players and on devices).
+              {metadata.from && (
+                <>
+                  {" "}
+                  They were taken from <b>{metadata.from}</b>.
+                </>
+              )}{" "}
+              To change what a file itself says, use the tag button on its row in the library.
+            </>
+          }
+          fields={metadata.fields}
+          cover={metadata.cover}
           onChooseCover={() => changeDetails((a) => a.choose_cover())}
           onRemoveCover={() => changeDetails((a) => a.remove_cover())}
-          onTakeFrom={(id) => changeDetails((a) => a.metadata_from(id))}
-          onClose={() => setDetailsOpen(false)}
+          extra={<TakeFrom sources={sourceList} onTake={(id) => changeDetails((a) => a.metadata_from(id))} />}
+          onClose={closeDetails}
+          actions={(draft) => (
+            <>
+              <span className="spacer" />
+              <button type="button" className="btn" onClick={closeDetails}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  void changeDetails((a) => a.set_metadata(draft));
+                  closeDetails();
+                }}
+              >
+                Save
+              </button>
+            </>
+          )}
+        />
+      )}
+      {fileDetailsFor && api && state.sources[fileDetailsFor] && (
+        <FileDetails
+          api={api}
+          source={state.sources[fileDetailsFor]!}
+          blocked={taskBlocker(tasks, fileDetailsFor) ?? (hasTasks ? "Wait for the running tasks to finish (or cancel them) before changing a file." : null)}
+          onWritten={(source, details) => {
+            dispatch({ type: "sourcesAdded", sources: [source] });
+            setMetadata(details);
+          }}
+          onUsed={(details) => {
+            setMetadata(details);
+            setMetaDirty(true);
+          }}
+          onError={reportTaskError}
+          onClose={closeFileDetails}
         />
       )}
       {recovery && <RecoveryDialog entry={recovery} onRestore={restoreRecovery} onDismiss={() => setRecovery(null)} />}

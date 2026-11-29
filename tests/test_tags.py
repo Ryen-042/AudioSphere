@@ -100,3 +100,62 @@ def test_arguments_for_each_format():
     assert tags.cover_map_args("wav") == [] and tags.cover_map_args("ogg") == []
     assert "attached_pic" in tags.cover_map_args("flac") and "title=Album cover" in tags.cover_map_args("mp3")
     assert any(a.startswith("METADATA_BLOCK_PICTURE=") for a in tags.metadata_args("ogg", {}, tags.normalize_cover(picture(64, 64))))
+
+
+# ----- writing into a file -----------------------------------------------------
+
+NEW = {"title": "Corrected", "artist": "Someone Else", "album": "", "albumArtist": "", "year": "2027",
+       "track": "", "genre": "", "comment": "fixed by hand"}
+
+
+def tagged_copy(clip, tmp_path, fmt):
+    path = export(clip, tmp_path, fmt, tags=DETAILS, cover=tags.normalize_cover(picture()))
+    return path
+
+
+@pytest.mark.parametrize("fmt", ["mp3", "m4a", "flac", "ogg", "wav"])
+def test_details_are_rewritten_in_place_without_touching_the_audio(clip, tmp_path, fmt):
+    path = tagged_copy(clip, tmp_path, fmt)
+    audio = media.decode_mono(path, 44100, media.probe(path).channels)
+    before = sorted(p.name for p in tmp_path.iterdir())
+    tags.write_file(path, NEW)  # the cover is kept
+    expected = dict(NEW)
+    found = tags.read_tags(path)
+    assert {k: v for k, v in found.items() if k != "albumArtist" or fmt != "wav"} == {k: v for k, v in expected.items() if k != "albumArtist" or fmt != "wav"}
+    assert found["album"] == "" and found["track"] == ""  # an empty detail is removed
+    if fmt != "wav":
+        assert tags.read_cover(path) is not None  # kept
+    after = media.decode_mono(path, 44100, media.probe(path).channels)
+    assert len(after) == len(audio) and np.abs(after - audio).max() < 1e-6  # not re-encoded
+    assert sorted(p.name for p in tmp_path.iterdir()) == before  # no temporary file left behind
+
+
+@pytest.mark.parametrize("fmt", ["mp3", "m4a", "flac", "ogg"])
+def test_the_cover_can_be_removed_or_replaced_in_the_file(clip, tmp_path, fmt):
+    path = tagged_copy(clip, tmp_path, fmt)
+    tags.write_file(path, DETAILS, tags.normalize_cover(picture(300, 200)))
+    assert tags.jpeg_size(tags.read_cover(path)) == (300, 200)  # replaced
+    tags.write_file(path, DETAILS, None)
+    assert tags.read_cover(path) is None  # removed
+    assert tags.read_tags(path)["title"] == "Episode 12"  # the text stayed
+
+
+def test_details_this_app_does_not_know_are_kept(clip, tmp_path):
+    path = tagged_copy(clip, tmp_path, "mp3")
+    extra = str(tmp_path / "extra.mp3")
+    subprocess.run([media.tool("ffmpeg"), "-v", "error", "-y", "-i", path, "-map", "0", "-c", "copy",
+                    "-metadata", "composer=A. Composer", "-id3v2_version", "3", extra], check=True, creationflags=media.NO_WINDOW)
+    tags.write_file(extra, NEW)
+    assert tags._probe(extra)["format"]["tags"]["composer"] == "A. Composer"
+    assert tags.read_tags(extra)["title"] == "Corrected"
+
+
+def test_a_file_that_cannot_be_rewritten_is_left_exactly_as_it_was(clip, tmp_path):
+    assert tags.rewritable("a.mp3") is None and "cannot be changed" in tags.rewritable("a.mp4")
+    with pytest.raises(ValueError, match="cannot be changed"):
+        tags.write_file(str(tmp_path / "a.mp4"), NEW)
+    broken = tmp_path / "broken.mp3"
+    broken.write_bytes(b"this is not audio")
+    with pytest.raises(media.MediaError):
+        tags.write_file(str(broken), NEW)
+    assert broken.read_bytes() == b"this is not audio" and sorted(p.name for p in tmp_path.iterdir()) == ["broken.mp3", "src1.wav"]  # no temporary file

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,7 @@ class Api:
         self._meta_fields = tags.empty_fields()
         self._meta_cover: bytes | None = None
         self._meta_from: str | None = None  # the file they were taken from
+        self._tag_lines: dict[str, str] = {}  # source id -> "Title \u2014 Artist" of an imported file
 
     def _attach(self, window: webview.Window) -> None:
         self._window = window
@@ -148,6 +150,7 @@ class Api:
             "channels": source.info.channels,
             "origin": self._origin.get(source.id),
             "madeFrom": self._parent.get(source.id),
+            "details": self._tag_lines.get(source.id),
             # seconds into that original where this file starts (isolated parts)
             "originOffset": self._offset.get(source.id, 0.0),
             # made by AudioSphere (isolation output), as opposed to imported
@@ -171,7 +174,24 @@ class Api:
             source = Source(source_id, path, info)
             self._sources[source_id] = source
             self._names[source_id] = name or Path(path).name
-            return source
+        self._remember_details(source)
+        return source
+
+    @staticmethod
+    def _detail_line(fields: dict[str, str]) -> str | None:
+        parts = [fields.get("title", ""), fields.get("artist", "")]
+        return " \u2014 ".join(p for p in parts if p) or None
+
+    def _remember_details(self, source: Source) -> None:
+        """Notes what an imported file's title and artist are, for the library to show."""
+        if self._info(source)["generated"]:
+            return
+        line = self._detail_line(tags.read_tags(source.path))
+        with self._lock:
+            if line:
+                self._tag_lines[source.id] = line
+            else:
+                self._tag_lines.pop(source.id, None)
 
     def _source(self, source_id: str) -> Source:
         with self._lock:
@@ -292,6 +312,7 @@ class Api:
                 raise ValueError(f"\"{derived[0]}\" was made from this file. Remove that file first.")
             del self._sources[source_id]
             del self._names[source_id]
+            self._tag_lines.pop(source_id, None)
             self._origin.pop(source_id, None)
             self._offset.pop(source_id, None)
             self._parent.pop(source_id, None)
@@ -331,6 +352,84 @@ class Api:
             cover = tags.normalize_cover(data)
             with self._lock:
                 self._meta_cover = cover
+        return self.get_metadata()
+
+    def file_details(self, source_id: str) -> dict[str, Any]:
+        """The details written in an imported file, and whether they can be changed in the
+        file: ``name``, ``fields``, ``cover``, ``writable`` and, if not, ``reason``."""
+        source = self._source(source_id)
+        if self._info(source)["generated"]:
+            raise ValueError("This file was made by AudioSphere. Its exports use the details of the file it was made from.")
+        reason = tags.rewritable(source.path)
+        return {"name": self._names[source_id], "fields": tags.read_tags(source.path),
+                "cover": self._data_url(tags.read_cover(source.path)), "writable": reason is None, "reason": reason}
+
+    def choose_picture(self) -> str | None:
+        """Asks for a picture and returns it as a small JPEG the page can show (None if the
+        dialog was cancelled). Nothing is changed until the person saves."""
+        assert self._window is not None
+        chosen = _first(self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=_IMAGE_TYPES))
+        if chosen is None:
+            return None
+        try:
+            if os.path.getsize(chosen) > _MAX_PICTURE_FILE:
+                raise ValueError("That picture is too large.")
+            data = Path(chosen).read_bytes()
+        except OSError as error:
+            raise ValueError(f"Could not read the picture: {error}") from error
+        return self._data_url(tags.normalize_cover(data))
+
+    @staticmethod
+    def _cover_choice(cover: Any) -> object:
+        """A cover as the page sends it: "keep", None (remove) or a JPEG data URL."""
+        if cover == "keep":
+            return tags.KEEP
+        if cover is None:
+            return None
+        prefix = "data:image/jpeg;base64,"
+        if isinstance(cover, str) and cover.startswith(prefix):
+            try:
+                data = base64.b64decode(cover[len(prefix):], validate=True)
+            except (binascii.Error, ValueError):
+                data = b""
+            if data[:2] == b"\xff\xd8" and len(data) <= tags.MAX_COVER_BYTES:
+                return data
+        raise ValueError("The cover picture is not valid.")
+
+    def write_file_details(self, source_id: str, fields: Any, cover: Any = "keep") -> dict[str, Any]:
+        """Writes the details into the imported file itself (the audio is not re-encoded).
+        Asks first, naming the file. ``cover``: "keep", None to remove it, or a picture from
+        ``choose_picture``. Returns ``{"saved": False}`` if declined, else ``{"saved": True,
+        "file": <file_details>, "metadata": <the project's details>}``."""
+        source = self._source(source_id)
+        if self._info(source)["generated"]:
+            raise ValueError("Only files you imported can be changed.")
+        clean, choice = tags.clean_fields(fields), self._cover_choice(cover)
+        reason = tags.rewritable(source.path)
+        if reason:
+            raise ValueError(reason)
+        self._require_idle()
+        if self._window is not None and not self._window.create_confirmation_dialog(
+                "Change the file?",
+                f"This writes the details into the file itself:\n\n{source.path}\n\n"
+                "The audio is not changed. Continue?"):
+            return {"saved": False}
+        tags.write_file(source.path, clean, choice)
+        self._remember_details(source)
+        with self._lock:
+            if self._meta_from == self._names.get(source_id):  # the project's details came from this file: they follow it
+                self._meta_fields, self._meta_cover = dict(clean), tags.read_cover(source.path)
+        return {"saved": True, "file": self.file_details(source_id), "metadata": self.get_metadata(),
+                "source": self._info(source)}
+
+    def use_file_details(self, source_id: str, fields: Any, cover: Any = "keep") -> dict[str, Any]:
+        """Makes these details (as edited, with the file's own cover for "keep") the project's,
+        which exports write. The file itself is not touched."""
+        source = self._source(source_id)
+        clean, choice = tags.clean_fields(fields), self._cover_choice(cover)
+        picture = tags.read_cover(source.path) if choice is tags.KEEP else choice
+        with self._lock:
+            self._meta_fields, self._meta_cover, self._meta_from = clean, picture, self._names.get(source_id)
         return self.get_metadata()
 
     def remove_cover(self) -> dict[str, Any]:
@@ -909,6 +1008,7 @@ class Api:
             self._origin, self._offset, self._parent = {}, {}, {}
             self._next_id = 1
             self._meta_fields, self._meta_cover, self._meta_from = tags.empty_fields(), None, None
+            self._tag_lines = {}
         self._session, self._dirty = None, False
         return True
 
@@ -1101,8 +1201,11 @@ class Api:
             self._origin = origins
             self._parent = parents
             self._meta_fields, self._meta_cover, self._meta_from = details
+            self._tag_lines = {}
             self._offset = {v: o for v, o in offsets.items() if v in origins}
             self._next_id = highest + 1
+        with ThreadPoolExecutor(max_workers=4) as pool:  # one ffprobe per file: not one after the other
+            list(pool.map(self._remember_details, [source for source, _ in staged.values()]))
         loaded_project = {
             "sources": [self._info(s) for s, _ in staged.values()],
             "clips": clips,

@@ -1,5 +1,5 @@
 /** Typed access to the Python engine exposed by pywebview (`window.pywebview.api`). */
-import type { ClipDto, ExportOptions, ExportPreset, Format, GpuStatus, MetaKey, Metadata, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
+import type { ClipDto, ExportOptions, ExportPreset, Format, FileDetailsInfo, GpuStatus, MetaKey, Metadata, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
 
 /** A project in the history: the first imported file's name, when it was last edited (seconds since 1970),
  * whether it has edits that are not in its saved file, and that file's name if it was saved. */
@@ -50,6 +50,14 @@ export interface Api {
   remove_cover(): Promise<Metadata>;
   /** Takes a library file's details (a file made by Isolate: its original's). */
   metadata_from(sourceId: string): Promise<Metadata>;
+  /** The details written in an imported file. */
+  file_details(sourceId: string): Promise<FileDetailsInfo>;
+  /** Asks for a picture and returns it as a small JPEG to show (null if cancelled); nothing is changed yet. */
+  choose_picture(): Promise<string | null>;
+  /** Writes the details into the imported file itself, after asking. cover: "keep", null to remove, or a picture from choose_picture. */
+  write_file_details(sourceId: string, fields: Record<MetaKey, string>, cover: string | null): Promise<{ saved: false } | { saved: true; file: FileDetailsInfo; metadata: Metadata; source: Source }>;
+  /** Makes these details the project's (what exports write); the file is not touched. */
+  use_file_details(sourceId: string, fields: Record<MetaKey, string>, cover: string | null): Promise<Metadata>;
   export_audio(clips: ClipDto[], format: Format, speed: number, options?: ExportOptions): Promise<string | null>;
   /** Exports one whole file without putting it on the timeline; like export_audio. */
   export_source(sourceId: string, format: Format, speed: number, options?: ExportOptions): Promise<string | null>;

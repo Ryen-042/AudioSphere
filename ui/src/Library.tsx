@@ -30,6 +30,8 @@ interface Props {
   /** Files whose waveform is shown below the timeline (several can be, to compare them). */
   viewingIds: string[];
   onView(id: string): void;
+  /** Opens the details (title, artist, cover...) written in an imported file. */
+  onDetails(id: string): void;
 }
 
 const channelLabel = (n: number) => (n === 1 ? "mono" : n === 2 ? "stereo" : `${n} ch`);
@@ -277,6 +279,11 @@ export function Library(p: Props) {
                   <span className="source-title">{source.name}</span>
                   {members > 0 && collapsed.has(source.id) && <span className="muted"> +{members}</span>}
                 </div>
+                {source.details && (
+                  <div className="source-details" title={`${source.details} (written in the file)`}>
+                    {source.details}
+                  </div>
+                )}
                 <div className="muted source-meta">
                   {formatDuration(source.duration)} · {channelLabel(source.channels)} ·{" "}
                   {(source.sampleRate / 1000).toFixed(source.sampleRate % 1000 ? 1 : 0)} kHz
@@ -304,6 +311,17 @@ export function Library(p: Props) {
                   >
                     <Icon name="wave" size={14} /> Isolate…
                   </button>
+                  {!source.generated && (
+                    <button
+                      type="button"
+                      className="btn small icon-only"
+                      aria-label={`Details of ${source.name}: title, artist, cover`}
+                      title="Details: title, artist, cover… (edit them, and save them into the file)"
+                      onClick={() => p.onDetails(source.id)}
+                    >
+                      <Icon name="tag" size={14} />
+                    </button>
+                  )}
                   <MoreMenu
                     source={source}
                     viewing={viewingIds.includes(source.id)}

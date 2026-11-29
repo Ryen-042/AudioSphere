@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import struct
 import subprocess
+import tempfile
 from collections.abc import Mapping
 
-from audiosphere.engine.media import NO_WINDOW, MediaError, tool
+from audiosphere.engine.media import NO_WINDOW, MediaError, probe, tool
 
 # The names the UI uses -> the names ffmpeg and the file formats use.
 FIELDS: dict[str, str] = {
@@ -180,3 +182,72 @@ def cover_map_args(fmt: str) -> list[str]:
     if fmt == "mp3":
         args += ["-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"]
     return args
+
+
+# ----- writing the details back into a file ---------------------------------
+
+KEEP = object()  # "leave the cover as it is"
+# The files whose details can be changed in place: extension -> the ffmpeg muxer that rewrites them.
+_REWRITABLE = {".mp3": "mp3", ".m4a": "ipod", ".flac": "flac", ".ogg": "ogg", ".wav": "wav"}
+
+
+def rewritable(path: str) -> str | None:
+    """None if the details of this file can be changed in place, else why not."""
+    extension = os.path.splitext(path)[1].lower()
+    if extension in _REWRITABLE:
+        return None
+    return f"{extension or 'This kind of'} files cannot be changed here. The details can still be used for exports."
+
+
+def write_file(path: str, fields: Mapping[str, str], cover: object = KEEP) -> None:
+    """Writes the details into the audio file itself, without re-encoding the audio: the
+    file is copied stream for stream into a temporary file beside it with the new details,
+    checked, and then put in the original's place. ``cover`` is a JPEG, None (remove it)
+    or ``KEEP``. Other details the file has (composer, ...) are kept."""
+    extension = os.path.splitext(path)[1].lower()
+    muxer = _REWRITABLE.get(extension)
+    if muxer is None:
+        raise ValueError(rewritable(path))
+    fmt = "m4a" if muxer == "ipod" else muxer
+    original = probe(path)  # fails early for a file that cannot be read
+    picture = None
+    if fmt in TAGGED_COVER:  # Ogg keeps the picture inside a comment: it is written again
+        picture = read_cover(path) if cover is KEEP else cover
+    handle, temporary = tempfile.mkstemp(prefix=".audiosphere-", suffix=extension, dir=os.path.dirname(path) or ".")
+    os.close(handle)
+    folder = tempfile.TemporaryDirectory(prefix="audiosphere-cover-")
+    try:
+        command = [tool("ffmpeg"), "-v", "error", "-nostdin", "-y", "-i", path]
+        if fmt in ATTACHED_COVER and isinstance(cover, bytes):
+            cover_path = os.path.join(folder.name, "cover.jpg")
+            with open(cover_path, "wb") as out:
+                out.write(cover)
+            command += ["-i", cover_path, *cover_map_args(fmt), "-c:a", "copy"]
+        elif fmt in ATTACHED_COVER and cover is KEEP:
+            command += ["-map", "0", "-c", "copy"]
+        else:
+            command += ["-map", "0:a", "-c", "copy"]
+        # Ogg keeps its comments on the audio stream, and those win over the file's: write there
+        scope = "-metadata:s:a:0" if fmt == "ogg" else "-metadata"
+        for name, key in FIELDS.items():  # an empty value removes the detail
+            command += [scope, f"{key}={fields.get(name, '')}"]
+        if fmt == "mp3":
+            command += ["-id3v2_version", "3"]
+        if isinstance(picture, bytes):
+            command += [scope, f"METADATA_BLOCK_PICTURE={picture_comment(picture)}"]
+        command += ["-f", muxer, temporary]
+        result = _run(command)
+        if result.returncode != 0:
+            raise MediaError(result.stderr.decode(errors="replace").strip() or "The details could not be written.")
+        written = probe(temporary)
+        if (written.sample_rate, written.channels) != (original.sample_rate, original.channels) or \
+                abs(written.duration - original.duration) > max(0.1, original.duration * 0.01):
+            raise MediaError("The rewritten file does not match the original, so the original was left as it is.")
+        try:
+            os.replace(temporary, path)
+        except PermissionError as error:
+            raise MediaError("The file could not be replaced. Is it open in another program?") from error
+    finally:
+        folder.cleanup()
+        if os.path.exists(temporary):
+            os.unlink(temporary)

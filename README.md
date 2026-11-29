@@ -171,6 +171,12 @@ and the original and every result open side by side in the sync viewer, with a *
 - **Edit and write.** Export… has **Edit details…** (the text, a cover picture you choose, remove cover) and a switch for
   writing them into the file. They are saved with the project and its history entry. Exporting every library file writes
   each file's own details (a file made by Isolate gets those of the file it was made from).
+- **Without exporting.** The toolbar's **Details…** opens the project's details at any time. Each imported file's library
+  row shows its title and artist and has a **tag button** that opens what the file itself says: change it and **Save into
+  the file** (the audio is copied stream for stream, not re-encoded, through a temporary file that is checked before it
+  replaces the original; the app asks first and names the file) or **Use for the export** (the file is not touched). MP3, M4A,
+  FLAC, Ogg and WAV files can be changed in place; other kinds can only have their details used for exports. Details this
+  app does not know (composer, ...) are kept.
 - **Formats.** MP3 (ID3v2.3), M4A and FLAC carry text and cover; Ogg carries text and the cover as a picture comment; WAV
   keeps the text but has no place for a cover or the album artist. A cover is always stored as a JPEG of at most 1000 px, so
   project files stay small. `audiosphere/engine/tags.py` reads and builds all of this; an unreadable tag is left empty.

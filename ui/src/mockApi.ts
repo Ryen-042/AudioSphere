@@ -61,7 +61,7 @@ const labelsOf = (method: string, compare?: boolean): [string, string] => {
 const outputsOf = (method: string) => methods.find((m) => m.id === method)?.outputs ?? methods[0]!.outputs;
 
 function makeSource(name: string, duration: number, channels = 2, origin: string | null = null, generated = false, madeFrom: string | null = origin): Source {
-  const source = { id: `s${nextSource++}`, name, duration, sampleRate: 48000, channels, origin, madeFrom, originOffset: 0, generated };
+  const source: Source = { id: `s${nextSource++}`, name, duration, sampleRate: 48000, channels, origin, madeFrom, originOffset: 0, generated, details: generated ? null : "Episode 12 — The Host" };
   sources.set(source.id, source);
   return source;
 }
@@ -169,6 +169,21 @@ export const mockApi: Api = {
   metadata_from(sourceId) {
     details.from = sources.get(sourceId)?.name ?? null;
     return delay({ ...details, fields: { ...details.fields } });
+  },
+  async file_details(sourceId) {
+    return { name: sources.get(sourceId)?.name ?? "file", fields: { ...details.fields }, cover: details.cover, writable: true, reason: null };
+  },
+  choose_picture: () => delay<string | null>(coverPicture),
+  async write_file_details(sourceId, fields, cover) {
+    details.fields = { ...fields };
+    details.cover = cover === "keep" ? details.cover : cover;
+    const source = sources.get(sourceId)!;
+    source.details = [fields.title, fields.artist].filter(Boolean).join(" — ") || null;
+    return { saved: true as const, file: await this.file_details(sourceId), metadata: { ...details, fields: { ...details.fields } }, source: { ...source } };
+  },
+  async use_file_details(_sourceId, fields) {
+    details.fields = { ...fields };
+    return { ...details, fields: { ...details.fields } };
   },
   export_presets: () => delay([
     { id: "podcast", name: "Podcast", description: "MP3 at -16 LUFS: the usual level for podcasts.", format: "mp3" as const, loudness: -16, mono: false, bitrate: null },

@@ -175,19 +175,22 @@ export function ExportDialog(p: Props) {
           title, artist and cover into the file
         </label>
         {settings.details && (
-          <p className="muted">
-            {scope === "library"
-              ? "Each file gets its own details (a file made by Isolate gets those of the file it was made from)."
-              : [p.metadata.fields.title && `Title: ${p.metadata.fields.title}`, p.metadata.fields.artist && `Artist: ${p.metadata.fields.artist}`, p.metadata.cover && "with a cover"]
-                  .filter(Boolean)
-                  .join(" · ") || "No details yet."}{" "}
+          <div className="details-box">
+            <Icon name="tag" />
+            <span className="details-summary">
+              {scope === "library"
+                ? "Each file gets its own details (a file made by Isolate gets those of the file it was made from)."
+                : [p.metadata.fields.title && `Title: ${p.metadata.fields.title}`, p.metadata.fields.artist && `Artist: ${p.metadata.fields.artist}`, p.metadata.cover && "with a cover"]
+                    .filter(Boolean)
+                    .join(" · ") || "No title, artist or cover yet."}
+              {settings.format === "wav" && p.metadata.cover && scope === "timeline" && " (WAV has no place for the cover.)"}
+            </span>
             {scope === "timeline" && (
-              <button type="button" className="btn small" onClick={p.onDetails}>
-                Edit details…
+              <button type="button" className="btn" onClick={p.onDetails}>
+                <Icon name="tag" size={15} /> Edit details…
               </button>
             )}
-            {settings.format === "wav" && p.metadata.cover && scope === "timeline" && " WAV has no place for the cover."}
-          </p>
+          </div>
         )}
 
         {scope === "timeline" && (

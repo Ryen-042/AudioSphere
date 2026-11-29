@@ -241,6 +241,12 @@ input[type="number"]:disabled, select:disabled { opacity: 0.5; }
 .scope { border: 0; padding: 0; margin: 6px 0 4px; display: grid; gap: 4px; }
 .loudness-line { display: flex; align-items: center; gap: 12px; margin: 8px 0; flex-wrap: wrap; }
 .check.block { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+.icon-only { padding: 0 7px; }
+.source-actions { gap: 3px; }
+.source-actions .btn.small { padding: 0 7px; }
+.source-details { font-size: 12.5px; color: var(--text); opacity: 0.8; margin: 1px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.details-box { display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin: 8px 0; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--accent-soft); }
+.details-summary { flex: 1; min-width: 0; line-height: 1.4; }
 .details-layout { display: grid; grid-template-columns: 180px 1fr; gap: 16px; margin: 10px 0; }
 .cover { display: grid; gap: 8px; align-content: start; }
 .cover img, .cover-empty { width: 180px; height: 180px; object-fit: cover; border-radius: var(--radius); border: 1px solid var(--border); }

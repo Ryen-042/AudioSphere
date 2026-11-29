@@ -1023,3 +1023,104 @@ def test_a_library_file_exports_with_its_own_details_and_a_voice_with_its_origin
     api._attach(Dialogs(single))
     assert wait(api, api.export_source(voice["id"], "mp3"))["status"] == "done"
     assert tags.read_tags(single)["title"] == "Original title" and tags.read_cover(single) is not None
+
+
+class Confirming(Dialogs):
+    """File dialogs plus a yes/no question that records what was asked."""
+
+    def __init__(self, answer, *files):
+        super().__init__(*files)
+        self.answer, self.asked = answer, []
+
+    def create_confirmation_dialog(self, title, message):
+        self.asked.append((title, message))
+        return self.answer
+
+
+def test_the_library_shows_what_an_imported_files_details_say(api, make_source, tmp_path):
+    tagged = api._import_paths([tagged_file(make_source, tmp_path)])["sources"][0]
+    plain = api._import_paths([make_source(ramp(0.5), name="plain.wav").path])["sources"][0]
+    assert tagged["details"] == "Episode 12 — The Host" and plain["details"] is None
+    voice = wait(api, api.isolate(tagged["id"]))["result"]["voice"]
+    assert voice["details"] is None  # made by the app: the original's are shown for it
+
+
+def test_an_imported_files_details_can_be_read_and_written_into_the_file(api, make_source, tmp_path):
+    from audiosphere.engine import tags
+    path = tagged_file(make_source, tmp_path)
+    source = api._import_paths([path])["sources"][0]
+    shown = api.file_details(source["id"])
+    assert shown["fields"]["title"] == "Episode 12" and shown["cover"] and shown["writable"] and shown["reason"] is None
+
+    window = Confirming(True)
+    api._attach(window)
+    new = {**DETAILS, "title": "Fixed title", "artist": "Right Artist"}
+    done = api.write_file_details(source["id"], new, None)  # the cover is removed as well
+    assert done["saved"] is True and window.asked[0][0] == "Change the file?" and path in window.asked[0][1]
+    assert tags.read_tags(path)["title"] == "Fixed title" and tags.read_cover(path) is None
+    assert done["file"]["fields"]["artist"] == "Right Artist" and done["file"]["cover"] is None
+    assert api._tag_lines[source["id"]] == "Fixed title — Right Artist"  # the library line follows
+    # the project's details came from this file, so they follow it
+    assert done["metadata"]["fields"]["title"] == "Fixed title" and done["metadata"]["cover"] is None
+
+
+def test_writing_into_a_file_asks_first_and_is_careful(api, make_source, tmp_path):
+    from audiosphere.engine import tags
+    from tests.test_tags import picture
+    path = tagged_file(make_source, tmp_path)
+    source = api._import_paths([path])["sources"][0]
+    before = open(path, "rb").read()
+    api._attach(Confirming(False))
+    assert api.write_file_details(source["id"], {**DETAILS, "title": "No"}) == {"saved": False}
+    assert open(path, "rb").read() == before  # declined: nothing changed
+    api._attach(Confirming(True))
+    for bad in ({"nope": 1}, {"title": 5}):
+        with pytest.raises(ValueError):
+            api.write_file_details(source["id"], bad)
+    with pytest.raises(ValueError, match="not valid"):
+        api.write_file_details(source["id"], DETAILS, "data:image/jpeg;base64,####")
+    with pytest.raises(ValueError, match="not valid"):
+        api.write_file_details(source["id"], DETAILS, "somewhere/else.jpg")
+    import base64
+    new_cover = "data:image/jpeg;base64," + base64.b64encode(tags.normalize_cover(picture(120, 90))).decode()
+    api.write_file_details(source["id"], DETAILS, new_cover)
+    assert tags.jpeg_size(tags.read_cover(path)) == (120, 90)
+    voice = wait(api, api.isolate(source["id"]))["result"]["voice"]
+    with pytest.raises(ValueError, match="made by AudioSphere"):
+        api.file_details(voice["id"])
+    with pytest.raises(ValueError, match="Only files you imported"):
+        api.write_file_details(voice["id"], DETAILS)
+
+
+def test_a_file_that_cannot_be_rewritten_says_why_and_a_running_task_blocks_it(api, imported, make_source, tmp_path):
+    import shutil
+    mp4 = tmp_path / "clip.mp4"
+    shutil.copy(tagged_file(make_source, tmp_path, "t.mp3"), mp4)
+    source = api._import_paths([str(mp4)])["sources"][0]
+    shown = api.file_details(source["id"])
+    assert shown["writable"] is False and "cannot be changed" in shown["reason"]
+    api._attach(Confirming(True))
+    with pytest.raises(ValueError, match="cannot be changed"):
+        api.write_file_details(source["id"], DETAILS)
+    # the details can still be used for exports, without touching the file
+    assert api.use_file_details(source["id"], {**DETAILS, "title": "Only for export"})["fields"]["title"] == "Only for export"
+    assert api.get_metadata()["from"] == "clip.mp4" and api.get_metadata()["cover"] is not None  # "keep": the file's own cover
+
+    import threading
+    release = threading.Event()
+    api._jobs.start("export", lambda job: release.wait(5))
+    try:
+        with pytest.raises(ValueError, match="running tasks"):
+            api.write_file_details(imported["id"], DETAILS)
+    finally:
+        release.set()
+
+
+def test_a_picture_can_be_chosen_without_changing_anything_yet(api, tmp_path):
+    from tests.test_tags import picture
+    image = tmp_path / "cover.png"
+    image.write_bytes(picture(900, 900, "png"))
+    api._attach(Dialogs(str(image)))
+    assert api.choose_picture().startswith("data:image/jpeg;base64,") and api.get_metadata()["cover"] is None
+    api._attach(Dialogs(None))
+    assert api.choose_picture() is None

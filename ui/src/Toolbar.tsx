@@ -60,6 +60,8 @@ interface Props {
   onZoom(factor: number): void;
   onFit(): void;
   onExport(): void;
+  /** Opens the details (title, artist, cover) the exported file gets. */
+  onDetails(): void;
   onSave(): void;
   onOpen(): void;
   /** The projects kept automatically, newest first. */
@@ -509,6 +511,10 @@ export function Toolbar(p: Props) {
         <IconButton icon="fit" label="Fit timeline to window" disabled={!p.hasClips} onClick={p.onFit} />
       </div>
       <div className="group">
+        <button type="button" className="btn" onClick={p.onDetails}
+          title="Title, artist, cover… of the exported file (taken from your first file; you can change them)">
+          <Icon name="tag" /> Details…
+        </button>
         <button type="button" className="btn primary" disabled={!p.hasClips && !p.hasLibrary} onClick={p.onExport}
           title="Choose the format, loudness and more, then export">
           <Icon name="export" /> Export…
