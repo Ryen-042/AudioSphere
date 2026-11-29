@@ -212,12 +212,25 @@ input[type="number"]:disabled, select:disabled { opacity: 0.5; }
 
 /* Status bar */
 .status {
+  position: relative;
   grid-column: 1 / -1; display: flex; align-items: center; gap: 18px; min-height: 40px;
   padding: 6px 14px; background: var(--panel); border-top: 1px solid var(--border);
 }
 .hardware { white-space: nowrap; }
 .job { flex: 1; display: flex; align-items: center; gap: 12px; min-width: 0; }
 .job-stage { white-space: nowrap; font-weight: 600; }
+.task-label { max-width: 36ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.task-stage, .task-wait { white-space: nowrap; }
+.tasks-panel {
+  position: absolute; right: 12px; bottom: calc(100% + 6px); z-index: 9; width: min(640px, 92vw); max-height: 50vh; overflow-y: auto;
+  padding: 6px; display: grid; gap: 2px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--raised);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.task-row { display: flex; align-items: center; gap: 10px; padding: 4px 6px; }
+.task-row .task-label { flex: 0 1 230px; }
+.task-row .progress { flex: 1; }
+.task-row .task-wait { flex: 1; }
+.clip.processing { background-image: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.12) 0 8px, transparent 8px 16px); }
 .progress { flex: 1; height: 8px; min-width: 80px; border-radius: 99px; background: var(--raised); overflow: hidden; }
 .progress-fill { height: 100%; background: var(--accent); transition: width 0.35s ease; }
 .job-percent { width: 38px; text-align: right; font-variant-numeric: tabular-nums; }

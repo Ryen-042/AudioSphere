@@ -36,6 +36,8 @@ interface Props {
   onRange(start: number, end: number): void;
   /** Height in px of the waveform, or null to fill the space the window leaves. */
   trackHeight?: number | null;
+  /** Clips a running or waiting task will replace when it finishes. */
+  processing?: ReadonlySet<string>;
   onTrim(id: string, edge: TrimEdge, value: number): void;
 }
 
@@ -336,7 +338,8 @@ export function Timeline(p: Props) {
               <Fragment key={clip.id}>
               <button
                 type="button"
-                className={`clip${isSelected ? " selected" : ""}`}
+                className={`clip${isSelected ? " selected" : ""}${p.processing?.has(clip.id) ? " processing" : ""}`}
+                title={p.processing?.has(clip.id) ? "Being processed: a task replaces it when it finishes" : undefined}
                 style={{ left: starts[i]! * pps, width }}
                 aria-pressed={isSelected}
                 aria-label={`${source?.name ?? "Clip"}, ${formatTime(clipDuration(clip))}${

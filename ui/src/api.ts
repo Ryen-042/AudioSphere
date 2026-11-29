@@ -29,6 +29,8 @@ export interface Api {
   import_audio(): Promise<{ sources: Source[]; errors: string[] }>;
   get_peaks(sourceId: string): Promise<number[]>;
   get_job(jobId: string): Promise<JobState>;
+  /** Several jobs at once (ones the engine does not know are left out). */
+  get_jobs(jobIds: string[]): Promise<JobState[]>;
   cancel_job(jobId: string): Promise<void>;
   /** Resolves to a job id, or null if the user dismissed the save dialog. */
   export_audio(clips: ClipDto[], format: Format, speed: number): Promise<string | null>;

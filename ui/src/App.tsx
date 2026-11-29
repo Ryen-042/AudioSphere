@@ -4,7 +4,8 @@ import type { Api, HistoryEntry, Prefs } from "./api.ts";
 import { clipsInRange, mergeRun, runOf, timelineDuration } from "./edit.ts";
 import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } from "./format.ts";
 import { Icon } from "./icons.tsx";
-import { JobBar } from "./JobBar.tsx";
+import { TasksBar } from "./TasksBar.tsx";
+import { taskBlocker, useTasks } from "./tasks.ts";
 import { Library } from "./Library.tsx";
 import { useAudition } from "./audition.ts";
 import { usePlayer } from "./player.ts";
@@ -19,7 +20,7 @@ import { OptionsDialog } from "./OptionsDialog.tsx";
 import { SilenceBar, DEFAULT_SILENCE, type SilenceSettings } from "./SilenceBar.tsx";
 import { applyPlan, autoThresholdDb, fromResultTime, planTrim, toResultTime } from "./silence.ts";
 import { SplitDialog } from "./SplitDialog.tsx";
-import { canGroup, canRedoState, canUndoState, clipsOf, initialState, materializeRange, reducer, removeBlocker } from "./state.ts";
+import { canGroup, intactRun, sameClip, canRedoState, canUndoState, clipsOf, initialState, materializeRange, reducer, removeBlocker } from "./state.ts";
 import { MAX_PPS, MIN_PPS, Timeline, TrackResizer } from "./Timeline.tsx";
 import { Toolbar } from "./Toolbar.tsx";
 import type {
@@ -32,7 +33,6 @@ import type {
   BenchmarkResult,
   IsolatePartsResult,
   IsolateResult,
-  JobState,
   DropDetail,
   MissingFile,
   OpenResult,
@@ -61,7 +61,6 @@ export function App() {
   // The isolation dialog: what is about to be processed, and what to do once a method is chosen.
   const [choosing, setChoosing] = useState<{ target: string; seconds: number; run(method: string): void } | null>(null);
   const [peaks, setPeaks] = useState<Record<string, Float32Array>>({});
-  const [job, setJob] = useState<JobState | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   // Files a project being opened could not find (it loads once all are located).
   const [splitDialog, setSplitDialog] = useState(false);
@@ -133,11 +132,24 @@ export function App() {
   const mode: PreviewMode = canCompare ? compareMode : "processed";
   const stateRef = useRef(state);
   stateRef.current = state;
-  const jobTimer = useRef<number | undefined>(undefined);
   const peakGeneration = useRef(0);
   const peakRequested = useRef(new Set<string>());
 
   const notify = useCallback((kind: Notice["kind"], text: string) => setNotice({ kind, text }), []);
+
+  // Model jobs (isolation) wait their turn in the engine; the tasks are followed here.
+  const reportTaskError = useCallback((message: string) => notify("error", message), [notify]);
+  const { tasks, add: trackJob, cancel: cancelTask } = useTasks(api, reportTaskError);
+  const hasTasks = tasks.length > 0;
+  const downloadTask = tasks.find((t) => t.kind === "download") ?? null;
+  const benchmarkTask = tasks.find((t) => t.kind === "benchmark") ?? null;
+  // clips waiting to be replaced by a task's result
+  const processing = useMemo(() => {
+    const ids = new Set(tasks.flatMap((t) => t.clipIds));
+    const whole = new Set(tasks.filter((t) => t.kind === "isolate" && t.clipIds.length === 0).flatMap((t) => t.sourceIds));
+    for (const clip of clips) if (whole.has(clip.source)) ids.add(clip.id);
+    return ids;
+  }, [tasks, clips]);
 
   const player = usePlayer({
     api,
@@ -238,7 +250,6 @@ export function App() {
     });
     return () => {
       alive = false;
-      window.clearTimeout(jobTimer.current);
     };
   }, []);
 
@@ -279,43 +290,6 @@ export function App() {
     [notify],
   );
 
-  /** Polls a job until it stops running, mirroring it into the job bar. */
-  const trackJob = useCallback(
-    (initial: JobState, onSettled: (job: JobState) => void) => {
-      if (!api) return;
-      window.clearTimeout(jobTimer.current);
-      setJob(initial);
-      const poll = async () => {
-        try {
-          const current = await api.get_job(initial.id);
-          if (current.status === "running") {
-            setJob(current);
-            jobTimer.current = window.setTimeout(poll, 400);
-          } else {
-            setJob(null);
-            onSettled(current);
-          }
-        } catch (error) {
-          setJob(null);
-          notify("error", errorMessage(error));
-        }
-      };
-      void poll();
-    },
-    [api, notify],
-  );
-
-  const startedJob = (id: string, kind: JobState["kind"], stage: string): JobState => ({
-    id,
-    kind,
-    status: "running",
-    stage,
-    progress: 0,
-    etaSeconds: null,
-    error: null,
-    result: null,
-  });
-
   const addImported = (result: { sources: Source[]; errors: string[] }) => {
     const wasEmpty = clipsOf(stateRef.current).length === 0;
     if (result.sources.length > 0) {
@@ -340,7 +314,7 @@ export function App() {
   const removeSource = (id: string) =>
     attempt(async () => {
       if (!api) return;
-      const blocker = removeBlocker(stateRef.current, id);
+      const blocker = taskBlocker(tasks, id) ?? removeBlocker(stateRef.current, id);
       if (blocker !== null) return notify("info", blocker);
       await api.remove_source(id);
       if (audition.loadedId === id) audition.stop();
@@ -367,7 +341,7 @@ export function App() {
       if (!api) return;
       const id = await start(api);
       if (id === null) return; // save dialog dismissed
-      trackJob(startedJob(id, "export", "Exporting"), (done) => {
+      trackJob(id, "export", { label: "Exporting", sourceIds: [], clipIds: [] }, (done) => {
         if (done.status === "done") {
           const path = (done.result as { path: string } | null)?.path ?? "";
           notify("info", `Exported to ${path}`);
@@ -398,7 +372,7 @@ export function App() {
     attempt(async () => {
       if (!api) return;
       const id = await api.gpu_install();
-      trackJob(startedJob(id, "download", "Starting"), (done) => {
+      trackJob(id, "download", { label: "Downloading the GPU files", sourceIds: [], clipIds: [] }, (done) => {
         if (done.status === "done") {
           const found = (done.result as { found: { cuda?: boolean } }).found;
           notify(
@@ -419,7 +393,7 @@ export function App() {
     attempt(async () => {
       if (!api) return;
       const id = await api.benchmark_model(sourceId, methodId);
-      trackJob(startedJob(id, "benchmark", "Starting"), (done) => {
+      trackJob(id, "benchmark", { label: "Testing a model", sourceIds: [sourceId], clipIds: [] }, (done) => {
         if (done.status === "done") {
           const list = (done.result as BenchmarkResult).methods;
           setMethods(list);
@@ -468,8 +442,12 @@ export function App() {
     attempt(async () => {
       if (!api) return;
       const method = methodNamed(methodId);
+      if (tasks.some((t) => t.kind === "isolate" && t.clipIds.length === 0 && t.method === methodId && t.sourceIds.includes(sourceId))) {
+        return notify("info", "That file is already being isolated with this method.");
+      }
+      const name = stateRef.current.sources[sourceId]?.name ?? "audio";
       const id = await api.isolate(sourceId, methodId);
-      trackJob(startedJob(id, "isolate", "Starting"), (done) => {
+      trackJob(id, "isolate", { label: `Isolate “${name}”`, sourceIds: [sourceId], clipIds: [], method: methodId }, (done) => {
         if (done.status === "done") {
           const result = done.result as IsolateResult;
           const used = clipsOf(stateRef.current).some((c) => c.source === sourceId);
@@ -497,9 +475,16 @@ export function App() {
       if (!api) return;
       const method = methodNamed(methodId);
       const prepared = materializeRange(stateRef.current);
-      const targets = clipsOf(prepared).filter((c) => prepared.selected.includes(c.id));
-      if (targets.length === 0) {
+      const chosen = clipsOf(prepared).filter((c) => prepared.selected.includes(c.id));
+      if (chosen.length === 0) {
         notify("info", "Drag on the waveform to select the part to isolate.");
+        return;
+      }
+      // a part another task is already working on is not sent again
+      const taken = new Set(tasks.flatMap((t) => t.clipIds));
+      const targets = chosen.filter((c) => !taken.has(c.id));
+      if (targets.length === 0) {
+        notify("info", "That part is already being processed.");
         return;
       }
       dispatch({ type: "materializeRange" });
@@ -507,12 +492,23 @@ export function App() {
         targets.map(({ source, start, end }) => ({ source, start, end })),
         methodId,
       );
-      trackJob(startedJob(id, "isolate", "Starting"), (done) => {
+      const label = `Isolate ${targets.length === 1 ? "a selected part" : `${targets.length} selected parts`}`;
+      trackJob(id, "isolate", { label, sourceIds: [...new Set(targets.map((c) => c.source))], clipIds: targets.map((c) => c.id), method: methodId }, (done) => {
         if (done.status === "done") {
           const result = done.result as IsolatePartsResult;
-          dispatch({ type: "useIsolatedParts", ids: targets.map((c) => c.id), parts: result.parts });
+          // clips cut, moved or deleted while it ran are left as they are; their results are in the library
+          const now = clipsOf(stateRef.current);
+          const replaced = targets.filter((t) => now.some((c) => sameClip(c, t))).length;
+          dispatch({ type: "useIsolatedParts", targets, parts: result.parts });
           const [kept, removed] = method?.outputs ?? ["voice", "background"];
-          notify("info", `Done. The selected part now uses the ${kept} (Ctrl+Z reverts); the ${removed} is in the library.`);
+          notify(
+            "info",
+            replaced === targets.length
+              ? `Done. The selected part now uses the ${kept} (Ctrl+Z reverts); the ${removed} is in the library.`
+              : replaced === 0
+                ? `Done, but the timeline changed meanwhile, so nothing was replaced. The ${kept} and the ${removed} are in the library.`
+                : `Done. ${replaced} of ${targets.length} parts now use the ${kept}; the rest changed meanwhile and were left alone. The ${removed} is in the library.`,
+          );
         } else if (done.status === "error") {
           notify("error", done.error ?? "Voice isolation failed.");
         } else {
@@ -541,10 +537,19 @@ export function App() {
       const picked = run.map((i) => list[i]!);
       dispatch({ type: "materializeRange" });
       const id = await api.combine_clips(toDto(picked));
-      trackJob(startedJob(id, "combine", "Combining"), (done) => {
+      const info = { label: `Combine ${picked.length} clips`, sourceIds: [...new Set(picked.map((c) => c.source))], clipIds: picked.map((c) => c.id) };
+      trackJob(id, "combine", info, (done) => {
         if (done.status === "done") {
-          dispatch({ type: "useCombined", ids: picked.map((c) => c.id), source: (done.result as CombineResult).source });
-          notify("info", "Clips combined into one new file (Ctrl+Z reverts); it is also in the library.");
+          const now = clipsOf(stateRef.current);
+          const run = runOf(now, picked.map((c) => c.id));
+          const intact = run !== null && intactRun(now, run, picked);
+          dispatch({ type: "useCombined", picked, source: (done.result as CombineResult).source });
+          notify(
+            "info",
+            intact
+              ? "Clips combined into one new file (Ctrl+Z reverts); it is also in the library."
+              : "The clips changed while they were combined, so the timeline was left as it is. The combined file is in the library.",
+          );
         } else if (done.status === "error") {
           notify("error", done.error ?? "Combining failed.");
         } else {
@@ -552,10 +557,6 @@ export function App() {
         }
       });
     });
-
-  const cancelJob = () => {
-    if (api && job) void api.cancel_job(job.id).catch((e) => notify("error", errorMessage(e)));
-  };
 
   const saveProject = () =>
     attempt(async () => {
@@ -721,7 +722,7 @@ export function App() {
     nudge: (delta: -1 | 1) => dispatch({ type: "nudge", delta }),
     clear: () => dispatch({ type: "clearSelection" }),
     save: saveProject,
-    open: () => (job ? undefined : openProject()),
+    open: () => (hasTasks ? notify("info", "Wait for the running tasks, or cancel them, before opening a project.") : openProject()),
     faster: (up: boolean) => setSpeed((s) => stepSpeed(s, up ? 1 : -1)),
     // Space plays whatever the person is working with: the synced waveforms, else the timeline
     toggleLibrary,
@@ -800,7 +801,6 @@ export function App() {
       : null;
   const duration = useMemo(() => timelineDuration(clips), [clips]);
   const sourceList = state.sourceOrder.map((id) => state.sources[id]!);
-  const busy = job !== null;
 
   return (
     <div
@@ -820,14 +820,14 @@ export function App() {
         duration={duration}
         canSplit={clips.length > 0}
         hasSelection={hasTarget}
-        canIsolate={hasTarget && !busy}
+        canIsolate={hasTarget}
         canUndo={canUndoState(state)}
         canRedo={canRedoState(state)}
         gainDb={sharedGain}
         canMix={voiceClips.length > 0}
         mixPercent={sharedMix}
         onMix={(percent) => dispatch({ type: "wet", wet: percent / 100 })}
-        busy={busy}
+        locked={hasTasks}
         hasClips={clips.length > 0}
         format={format}
         onFormat={setFormat}
@@ -841,7 +841,7 @@ export function App() {
         onIsolate={askIsolateSelection}
         onSplitAt={() => setSplitDialog(true)}
         canPaste={state.clipboard.length > 0}
-        canCombine={selectedClips.length >= 2 && !busy}
+        canCombine={selectedClips.length >= 2}
         onCopy={actions.copy}
         onCut={actions.cut}
         onPaste={actions.paste}
@@ -863,7 +863,7 @@ export function App() {
         onToggleLibrary={toggleLibrary}
         onOptions={() => setOptionsOpen(true)}
         trimming={silence !== null}
-        canTrim={clips.length > 0 && job === null}
+        canTrim={clips.length > 0}
         onTrim={() => setSilence((open) => (open ? null : DEFAULT_SILENCE))}
       />
       <Library
@@ -884,13 +884,12 @@ export function App() {
         }
         canGroupUnder={(id, parent) => canGroup(state, id, parent)}
         sources={sourceList}
-        busy={busy}
         onImport={importAudio}
         onInsert={insertSource}
         onIsolate={askIsolate}
         onExport={exportSource}
         onRemove={removeSource}
-        removeBlocker={(id) => removeBlocker(state, id)}
+        removeBlocker={(id) => taskBlocker(tasks, id) ?? removeBlocker(state, id)}
         playingId={audition.playingId}
         viewingIds={views.map((v) => v.id)}
         onView={toggleView}
@@ -937,6 +936,7 @@ export function App() {
           showOriginal={showOriginal && canCompare}
           onRange={(start, end) => dispatch({ type: "setRange", start, end })}
           trackHeight={liveTrack ?? prefs.trackHeight}
+          processing={processing}
         />
         <TrackResizer
           onResize={setLiveTrack}
@@ -983,7 +983,7 @@ export function App() {
               ? `GPU · ${hardware.name}`
               : "CPU · isolating long recordings can take a while"}
         </span>
-        {job && <JobBar job={job} onCancel={cancelJob} />}
+        {hasTasks && <TasksBar tasks={tasks} onCancel={cancelTask} />}
       </footer>
       {splitDialog && (
         <SplitDialog
@@ -999,12 +999,12 @@ export function App() {
       {optionsOpen && api && (
         <OptionsDialog
           api={api}
-          job={job}
+          job={downloadTask}
           onInstall={installGpu}
           onRestart={restartApp}
           prefs={prefs}
           onPrefs={updatePrefs}
-          onCancelJob={cancelJob}
+          onCancelJob={() => downloadTask && cancelTask(downloadTask.id)}
           onClose={() => setOptionsOpen(false)}
         />
       )}
@@ -1013,9 +1013,9 @@ export function App() {
           api={api}
           methods={methods}
           sources={sourceList}
-          job={job}
+          job={benchmarkTask}
           onTest={testModel}
-          onCancelJob={cancelJob}
+          onCancelJob={() => benchmarkTask && cancelTask(benchmarkTask.id)}
           onRescan={refreshMethods}
           onMethods={setMethods}
           onClose={() => setModelsOpen(false)}

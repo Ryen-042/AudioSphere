@@ -114,7 +114,18 @@ class Api:
             "and autosave is off, so they will be lost."))
 
     def _on_closing(self) -> bool:
+        if self._jobs.busy() and self._window is not None and not self._window.create_confirmation_dialog(
+                "Tasks are running",
+                "AudioSphere is still working on something (or has tasks waiting). "
+                "Closing now cancels them. Close anyway?"):
+            return False
         return self._confirm_discard("Close AudioSphere?")
+
+    def _require_idle(self) -> None:
+        """Opening or replacing a project swaps the library out from under running
+        tasks, so it waits for them (they can be cancelled)."""
+        if self._jobs.busy():
+            raise ValueError("Wait for the running tasks to finish, or cancel them, first.")
 
     # ----- source registry (internal) ------------------------------------
 
@@ -184,12 +195,10 @@ class Api:
             projects = [p for p in paths if p.lower().endswith(".asproj")]
             if not projects:
                 result: dict[str, Any] = {"imported": self._import_paths(paths)}
-            elif self._jobs.busy():
-                raise ValueError("Wait for the current task to finish before "
-                                 "opening a project.")
-            elif not self._confirm_discard("Open this project?"):
-                return
             else:
+                self._require_idle()
+                if not self._confirm_discard("Open this project?"):
+                    return
                 result = {"opened": self._open_file(projects[0])}
         except ValueError as error:
             result = {"error": str(error)}
@@ -332,6 +341,18 @@ class Api:
     def get_job(self, job_id: str) -> dict[str, Any]:
         return self._jobs.get(job_id)
 
+    def get_jobs(self, job_ids: Any) -> list[dict[str, Any]]:
+        """The state of several jobs at once (ones this engine does not know are left out)."""
+        if not isinstance(job_ids, list):
+            raise ValueError("Job ids must be a list.")
+        found = []
+        for job_id in job_ids:
+            try:
+                found.append(self._jobs.get(job_id))
+            except (ValueError, TypeError):
+                pass
+        return found
+
     def cancel_job(self, job_id: str) -> None:
         self._jobs.cancel(job_id)
 
@@ -453,8 +474,8 @@ class Api:
     def gpu_install(self) -> str:
         """Downloads what is missing, installs the GPU files and tests them; returns
         the job id. Files already in the downloads folder are used, not fetched."""
-        if self._jobs.busy():
-            raise ValueError("Wait for the current task to finish.")
+        if self._jobs.active("download"):
+            raise ValueError("The GPU files are already being installed.")
         return self._jobs.start("download", lambda job: {"found": self._gpu.install(job)})
 
     def gpu_set_enabled(self, enabled: bool) -> None:
@@ -471,8 +492,7 @@ class Api:
     def restart_app(self) -> None:
         """Starts AudioSphere again and closes this window (GPU changes apply at
         start-up). Unsaved edits are lost, so the UI asks first."""
-        if self._jobs.busy():
-            raise ValueError("Wait for the current task to finish.")
+        self._require_idle()
         command = ([sys.executable] if getattr(sys, "frozen", False)
                    else [sys.executable, "-m", "audiosphere"])
         # the packaged program must not inherit this copy's start-up state
@@ -645,6 +665,7 @@ class Api:
         """Opens a project from the history and carries on with it (same result as
         ``open_project``, plus ``dirty``). ``None`` if the person declined."""
         self._history.read(history_id)  # fails for an unknown or damaged entry
+        self._require_idle()
         if not self._confirm_discard("Open this project?"):
             return None
         return self._open_entry(history_id)
@@ -671,8 +692,7 @@ class Api:
 
     def new_project(self) -> bool:
         """Empties the library for a fresh project. False if the person declined."""
-        if self._jobs.busy():
-            raise ValueError("Wait for the current task to finish.")
+        self._require_idle()
         if not self._confirm_discard("Start a new project?"):
             return False
         with self._lock:
@@ -736,6 +756,7 @@ class Api:
 
     def open_project(self) -> dict[str, Any] | None:
         assert self._window is not None
+        self._require_idle()
         if not self._confirm_discard("Open another project?"):
             return None
         path = _first(

@@ -17,7 +17,6 @@ interface Props {
   onGroup(id: string, parent: string | null): void;
   canGroupUnder(id: string, parent: string): boolean;
   sources: Source[];
-  busy: boolean;
   onImport(): void;
   onInsert(id: string): void;
   onIsolate(id: string): void;
@@ -70,9 +69,8 @@ function arrange(sources: Source[], collapsed: ReadonlySet<string>): Row[] {
 }
 
 /** The less common actions of one file, behind a "More" button. */
-function MoreMenu({ source, busy, onView, viewing, onExport, targets, inGroup, onGroup }: {
+function MoreMenu({ source, onView, viewing, onExport, targets, inGroup, onGroup }: {
   source: Source;
-  busy: boolean;
   viewing: boolean;
   onView(): void;
   onExport(): void;
@@ -161,7 +159,7 @@ function MoreMenu({ source, busy, onView, viewing, onExport, targets, inGroup, o
                 {viewing ? "Hide waveform" : "Show waveform"}
               </button>
               {source.generated && (
-                <button type="button" role="menuitem" disabled={busy} onClick={choose(onExport)}
+                <button type="button" role="menuitem" onClick={choose(onExport)}
                   title="Export this file as it is, in the format chosen in the toolbar">
                   Export this file…
                 </button>
@@ -223,7 +221,7 @@ function Divider({ width, onResize, onResized }: { width: number; onResize(w: nu
 }
 
 export function Library(p: Props) {
-  const { sources, busy, playingId, viewingIds } = p;
+  const { sources, playingId, viewingIds } = p;
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
   const toggleGroup = (id: string) =>
     setCollapsed((current) => {
@@ -301,7 +299,6 @@ export function Library(p: Props) {
                   <button
                     type="button"
                     className="btn small"
-                    disabled={busy}
                     onClick={() => p.onIsolate(source.id)}
                     title="Remove everything but the speaking voice"
                   >
@@ -309,7 +306,6 @@ export function Library(p: Props) {
                   </button>
                   <MoreMenu
                     source={source}
-                    busy={busy}
                     viewing={viewingIds.includes(source.id)}
                     onView={() => p.onView(source.id)}
                     onExport={() => p.onExport(source.id)}

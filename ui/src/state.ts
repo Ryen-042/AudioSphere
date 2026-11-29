@@ -55,9 +55,9 @@ export type Action =
   | { type: "cut" }
   | { type: "paste" }
   | { type: "mergePieces" }
-  | { type: "useCombined"; ids: string[]; source: Source }
+  | { type: "useCombined"; picked: Clip[]; source: Source }
   | { type: "setRange"; start: number; end: number }
-  | { type: "useIsolatedParts"; ids: string[]; parts: IsolateResult[] }
+  | { type: "useIsolatedParts"; targets: Pick<Clip, "id" | "source" | "start" | "end">[]; parts: IsolateResult[] }
   | { type: "trimSilence"; pieces: Record<string, Span[]> }
   | { type: "seek"; t: number }
   | { type: "undo" }
@@ -89,6 +89,19 @@ function addSources(state: State, added: readonly Source[]): State {
   }
   return { ...state, sources, sourceOrder };
 }
+
+/** Whether a clip is still the stretch of a file a task was started for (volume and mix may have changed since). */
+export const sameClip = (clip: Clip, then: Pick<Clip, "id" | "source" | "start" | "end">): boolean =>
+  clip.id === then.id && clip.source === then.source && clip.start === then.start && clip.end === then.end;
+
+/** Whether the clips at `run` are still exactly the ones a task combined. */
+export const intactRun = (clips: readonly Clip[], run: readonly number[], picked: readonly Clip[]): boolean =>
+  run.length === picked.length &&
+  run.every((index, k) => {
+    const clip = clips[index]!;
+    const then = picked[k]!;
+    return sameClip(clip, then) && clip.gainDb === then.gainDb && clip.wet === then.wet;
+  });
 
 /** Why a library file cannot be removed (null if it can). */
 export function removeBlocker(state: State, id: string): string | null {
@@ -336,9 +349,10 @@ function step(state: State, action: Action): State {
     }
 
     case "useCombined": {
-      const run = runOf(clips, action.ids);
-      if (!run) return addSources(state, [action.source]);
       const withSource = addSources(state, [action.source]);
+      const run = runOf(clips, action.picked.map((c) => c.id));
+      // only if those clips are still next to each other and unchanged; else it just joins the library
+      if (!run || !intactRun(clips, run, action.picked)) return withSource;
       const first = clips[run[0]!]!;
       const combined: Clip = { id: first.id, source: action.source.id, start: 0, end: action.source.duration, gainDb: 0, wet: 1 };
       const next = [...clips.slice(0, run[0]!), combined, ...clips.slice(run[run.length - 1]! + 1)];
@@ -362,11 +376,12 @@ function step(state: State, action: Action): State {
     case "useIsolatedParts": {
       let next = state;
       for (const part of action.parts) next = addSources(next, [part.voice, part.background]);
+      // a clip that was cut, moved or replaced while the job ran is left alone (its voice is in the library)
       const replaced = clips.map((clip) => {
-        const part = action.parts[action.ids.indexOf(clip.id)];
+        const part = action.parts[action.targets.findIndex((t) => sameClip(clip, t))];
         return part ? { ...clip, source: part.voice.id, start: 0, end: part.voice.duration } : clip;
       });
-      return settle(next, commit(next.history, replaced));
+      return replaced.every((clip, i) => clip === clips[i]) ? next : settle(next, commit(next.history, replaced));
     }
 
     case "seek":

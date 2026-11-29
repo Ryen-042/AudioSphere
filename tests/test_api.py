@@ -56,7 +56,7 @@ def wait(api, job_id, timeout=30):
     deadline = time.time() + timeout
     while time.time() < deadline:
         state = api.get_job(job_id)
-        if state["status"] != "running":
+        if state["status"] not in ("running", "queued"):
             return state
         time.sleep(0.02)
     raise AssertionError("job did not finish")
@@ -389,7 +389,7 @@ def test_dropped_project_opens_unless_a_job_is_running(api, imported, tmp_path):
 
     job = fresh.isolate(window.detail()["opened"]["sources"][0]["id"])
     fresh._on_drop(drop(path))
-    assert "Wait for the current task" in window.detail()["error"]
+    assert "Wait for the running tasks" in window.detail()["error"]
     fresh._isolator.gate.set()
     wait(fresh, job)
 

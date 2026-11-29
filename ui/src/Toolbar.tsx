@@ -31,7 +31,8 @@ interface Props {
   canMix: boolean;
   /** Voice share shared by the selected voice clips, as a percentage, or null. */
   mixPercent: number | null;
-  busy: boolean;
+  /** Tasks are running: opening or replacing a project waits for them. */
+  locked: boolean;
   hasClips: boolean;
   format: Format;
   onFormat(format: Format): void;
@@ -304,7 +305,7 @@ export function Toolbar(p: Props) {
     <header className="toolbar" role="toolbar" aria-label="Editing tools">
       <div className="toolbar-row">
       <div className="group">
-        <OpenButton busy={p.busy} history={p.history} onMenuOpen={p.onMenuOpen} onOpen={p.onOpen} onNewProject={p.onNewProject} onOpenHistory={p.onOpenHistory} onDeleteHistory={p.onDeleteHistory} />
+        <OpenButton busy={p.locked} history={p.history} onMenuOpen={p.onMenuOpen} onOpen={p.onOpen} onNewProject={p.onNewProject} onOpenHistory={p.onOpenHistory} onDeleteHistory={p.onDeleteHistory} />
         <IconButton icon="save" label="Save project" shortcut="Ctrl+S" disabled={!p.hasClips} onClick={p.onSave} text="Save" />
         <IconButton icon="settings" label="Options" onClick={p.onOptions} text="Options" />
         <button
@@ -503,7 +504,7 @@ export function Toolbar(p: Props) {
             {p.exportSize}
           </span>
         )}
-        <button type="button" className="btn primary" disabled={!p.hasClips || p.busy} onClick={p.onExport}>
+        <button type="button" className="btn primary" disabled={!p.hasClips} onClick={p.onExport}>
           <Icon name="export" /> Export
         </button>
       </div>

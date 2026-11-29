@@ -39,7 +39,10 @@ export type Format = (typeof FORMATS)[number];
 export interface JobState {
   id: string;
   kind: "export" | "isolate" | "combine" | "benchmark" | "download";
-  status: "running" | "done" | "error" | "cancelled";
+  /** "queued": waiting for its turn behind other model jobs. */
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  /** For a queued job: its place in the line (1 = next). */
+  queuePosition?: number;
   stage: string;
   progress: number;
   etaSeconds: number | null;

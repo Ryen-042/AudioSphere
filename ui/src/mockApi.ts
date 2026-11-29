@@ -67,6 +67,15 @@ function sineWavUrl(seconds: number, hz: number): string {
   return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
 }
 
+/** Model jobs run one after another (the real engine queues them); other jobs start at once. */
+let modelFree = 0;
+const startsAt = (kind: string, seconds: number): number => {
+  if (kind !== "isolate" && kind !== "benchmark") return Date.now();
+  const start = Math.max(Date.now(), modelFree);
+  modelFree = start + seconds * 1000;
+  return start;
+};
+
 const delay = <T,>(value: T, ms = 60) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
 
 export const mockApi: Api = {
@@ -99,18 +108,25 @@ export const mockApi: Api = {
   get_job(id) {
     const job = jobs.get(id);
     if (!job) return Promise.reject(new Error(`Unknown job ${id}`));
-    const progress = Math.min((Date.now() - job.started) / (job.seconds * 1000), 1);
-    const status: JobState["status"] = job.cancelled ? "cancelled" : progress >= 1 ? "done" : "running";
+    const waiting = !job.cancelled && Date.now() < job.started;
+    const progress = waiting ? 0 : Math.min((Date.now() - job.started) / (job.seconds * 1000), 1);
+    const status: JobState["status"] = job.cancelled ? "cancelled" : waiting ? "queued" : progress >= 1 ? "done" : "running";
+    const ahead = [...jobs.values()].filter((j) => j !== job && !j.cancelled && j.started > Date.now() && j.started < job.started).length;
     return delay({
       id,
       kind: job.kind,
       status,
-      stage: job.kind === "isolate" ? "Isolating" : job.kind === "benchmark" ? "Testing" : "Exporting",
+      stage: waiting ? "Waiting" : job.kind === "isolate" ? "Isolating" : job.kind === "benchmark" ? "Testing" : "Exporting",
       progress,
       etaSeconds: progress > 0.05 ? (job.seconds * (1 - progress)) : null,
       error: null,
       result: status === "done" ? job.result : null,
+      ...(waiting ? { queuePosition: ahead + 1 } : {}),
     }, 10);
+  },
+
+  async get_jobs(ids) {
+    return Promise.all(ids.map((id) => this.get_job(id)));
   },
 
   cancel_job(id) {
@@ -190,7 +206,7 @@ export const mockApi: Api = {
         cons: ["Separation quality is not rated by the app: listen to the result first"],
       });
     }
-    jobs.set(id, { started: Date.now(), seconds: 3, kind: "benchmark", cancelled: false, result: { methods: methods.map((m) => ({ ...m })) } });
+    jobs.set(id, { started: startsAt("benchmark", 3), seconds: 3, kind: "benchmark", cancelled: false, result: { methods: methods.map((m) => ({ ...m })) } });
     return delay(id);
   },
 
@@ -221,7 +237,7 @@ export const mockApi: Api = {
         background: makeSource(`${name} [part] (${removed})`, length, 1, null, true, part.source),
       };
     });
-    jobs.set(id, { started: Date.now(), seconds: 4, kind: "isolate", cancelled: false, result: { parts: made } });
+    jobs.set(id, { started: startsAt("isolate", 4), seconds: 4, kind: "isolate", cancelled: false, result: { parts: made } });
     return delay(id);
   },
 
@@ -233,7 +249,7 @@ export const mockApi: Api = {
       voice: makeSource(`${source?.name ?? "audio"} (${wanted})`, source?.duration ?? 1, 1, sourceId, true),
       background: makeSource(`${source?.name ?? "audio"} (${removed})`, source?.duration ?? 1, 1, null, true, sourceId),
     };
-    jobs.set(id, { started: Date.now(), seconds: 6, kind: "isolate", cancelled: false, result });
+    jobs.set(id, { started: startsAt("isolate", 6), seconds: 6, kind: "isolate", cancelled: false, result });
     return delay(id);
   },
 

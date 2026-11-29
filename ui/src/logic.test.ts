@@ -314,13 +314,19 @@ test("reducer: isolated parts replace exactly the clips they were made from", ()
   const ready = materializeRange(s);
   const target = clipsOf(ready).filter((c) => ready.selected.includes(c.id));
   const part = { voice: { ...src("s2", 4), origin: "s1" }, background: src("s3", 4) };
-  s = run(ready, { type: "gain", db: -3 }, { type: "useIsolatedParts", ids: target.map((c) => c.id), parts: [part] });
+  s = run(ready, { type: "gain", db: -3 }, { type: "useIsolatedParts", targets: target, parts: [part] });
   assert.deepEqual(clipsOf(s).map((c) => [c.source, c.start, c.end]), [["s1", 0, 2], ["s2", 0, 4], ["s1", 6, 10]]);
   assert.equal(clipsOf(s)[1]!.gainDb, -3); // settings carry over
   assert.deepEqual(s.sourceOrder, ["s1", "s2", "s3"]);
   // if the clip was removed while the job ran, nothing else is touched
-  const gone = run(ready, { type: "delete" }, { type: "useIsolatedParts", ids: target.map((c) => c.id), parts: [part] });
+  const gone = run(ready, { type: "delete" }, { type: "useIsolatedParts", targets: target, parts: [part] });
   assert.deepEqual(clipsOf(gone).map((c) => c.source), ["s1", "s1"]);
+  // a clip that was trimmed (or cut) while the job ran is not replaced, and nothing is added to the undo history
+  const trimmed = run(ready, { type: "trim", id: target[0]!.id, edge: "end", value: 5 });
+  const after = run(trimmed, { type: "useIsolatedParts", targets: target, parts: [part] });
+  assert.deepEqual(clipsOf(after).map((c) => c.source), ["s1", "s1", "s1"]);
+  assert.equal(after.history, trimmed.history);
+  assert.deepEqual(after.sourceOrder, ["s1", "s2", "s3"]); // the results are in the library all the same
 });
 
 test("parseTimestamps reads seconds and clock times, and reports bad entries", () => {
@@ -389,11 +395,13 @@ test("combine: pieces of one stretch merge back; other runs need a bounce", () =
   assert.deepEqual(clipsOf(s).map((c) => [c.start, c.end]), [[0, 6], [6, 10]]);
   const combined = { ...src("s9", 6), generated: true };
   let t = run(initialState, { type: "sourcesAdded", sources: [src("s1", 10), src("s2", 5)] }, { type: "insert", sourceId: "s1" }, { type: "insert", sourceId: "s2" });
-  const both = clipsOf(t).map((c) => c.id);
-  t = run(t, { type: "useCombined", ids: both, source: combined });
+  const both = clipsOf(t);
+  t = run(t, { type: "useCombined", picked: both, source: combined });
   assert.deepEqual(clipsOf(t).map((c) => [c.source, c.start, c.end]), [["s9", 0, 6]]);
   assert.equal(clipsOf(run(t, { type: "undo" })).length, 2);
-  assert.equal(clipsOf(run(t, { type: "useCombined", ids: ["gone"], source: combined })).length, 1); // stale ids: untouched
+  assert.equal(clipsOf(run(t, { type: "useCombined", picked: both, source: combined })).length, 1); // stale clips: untouched
+  const changed = run(run(initialState, { type: "sourcesAdded", sources: [src("s1", 10), src("s2", 5)] }, { type: "insert", sourceId: "s1" }, { type: "insert", sourceId: "s2" }), { type: "trim", id: both[0]!.id, edge: "end", value: 4 });
+  assert.equal(clipsOf(run(changed, { type: "useCombined", picked: both, source: combined })).length, 2); // trimmed meanwhile: kept
 });
 
 test("reducer: load replaces everything and restarts ids past the loaded clips", () => {
