@@ -1,5 +1,5 @@
 /** Typed access to the Python engine exposed by pywebview (`window.pywebview.api`). */
-import type { ClipDto, ExportOptions, ExportPreset, Format, FileDetailsInfo, GpuStatus, MetaKey, Metadata, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
+import type { ClipDto, ExportOptions, ExportPreset, Format, FileDetailsInfo, GpuStatus, Marker, MetaKey, Metadata, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
 
 /** A project in the history: the first imported file's name, when it was last edited (seconds since 1970),
  * whether it has edits that are not in its saved file, and that file's name if it was saved. */
@@ -108,6 +108,9 @@ export interface Api {
   /** The folder to copy extra isolation models into. */
   models_folder(): Promise<string>;
   open_models_folder(): Promise<void>;
+  get_markers(): Promise<Marker[]>;
+  /** Replaces the markers; returns them sorted and checked. */
+  set_markers(markers: Marker[]): Promise<Marker[]>;
   data_folder(): Promise<string>;
   open_data_folder(): Promise<void>;
   /** Tests a custom model on a library file; the job result is BenchmarkResult. */

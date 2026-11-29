@@ -1,4 +1,6 @@
+import json
 import os
+import subprocess
 
 import numpy as np
 import pytest
@@ -8,7 +10,7 @@ from audiosphere.engine import media
 from audiosphere.engine.jobs import Job, JobCancelled
 from audiosphere.engine.media import MediaError
 from audiosphere.engine.project import Clip
-from audiosphere.engine.render import (FORMATS, JOIN_FADE_SECONDS, Layer, iter_layers, render,
+from audiosphere.engine.render import (FORMATS, chapter_file, JOIN_FADE_SECONDS, Layer, iter_layers, render,
                                         soft_limit, tempo_args)
 from conftest import ramp
 
@@ -443,3 +445,21 @@ def test_export_options_are_checked():
     assert codec_args("mp3", "64k") == ["-c:a", "libmp3lame", "-b:a", "64k"]
     assert codec_args("flac", "64k") == ["-c:a", "flac"]  # a lossless format has no bitrate
     assert codec_args("mp3") == ["-c:a", "libmp3lame", "-q:a", "2"]
+
+
+def test_chapter_file_escapes_and_chains():
+    text = chapter_file([(0.0, "Intro"), (2.5, "A=B; #1")], 10.0)
+    assert "START=0\nEND=2500\ntitle=Intro" in text
+    assert "START=2500\nEND=10000" in text and r"title=A\=B\; \#1" in text
+
+
+@pytest.mark.parametrize("fmt", ["mp3", "m4a"])
+def test_chapters_are_written_into_the_file(make_source, tmp_path, fmt):
+    src = make_source(ramp(6.0))
+    out = render([Clip(src.id, 0.0, 6.0)], {src.id: src}, str(tmp_path / f"o.{fmt}"), fmt,
+                 chapters=[(0.5, "One"), (3.0, "Two")])
+    shown = subprocess.run([media.tool("ffprobe"), "-v", "error", "-show_chapters", "-of", "json", out],
+                           capture_output=True, text=True, check=True).stdout
+    chapters = json.loads(shown)["chapters"]
+    assert [c["tags"]["title"] for c in chapters] == ["One", "Two"]
+    assert float(chapters[1]["start_time"]) == pytest.approx(3.0, abs=0.05)

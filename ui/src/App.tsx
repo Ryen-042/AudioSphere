@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, u
 import { errorMessage, getApi } from "./api.ts";
 import type { Api, HistoryEntry, Prefs } from "./api.ts";
 import { clipDuration, clipStarts, clipsInRange, mergeRun, runOf, timelineDuration } from "./edit.ts";
-import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } from "./format.ts";
+import { estimateBytes, formatBytes, formatDuration, formatOfName, formatTime, stepSpeed } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import { TasksBar } from "./TasksBar.tsx";
 import { taskBlocker, useTasks } from "./tasks.ts";
@@ -47,6 +47,7 @@ import type {
   ExportPreset,
   ExportSettings,
   LoudnessReading,
+  Marker,
   Metadata,
   PreviewMode,
   Source,
@@ -84,6 +85,8 @@ export function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
   // Files a project being opened could not find (it loads once all are located).
   const [splitDialog, setSplitDialog] = useState(false);
+  const [markers, setMarkers] = useState<Marker[]>([]);
+  const [markerEdit, setMarkerEdit] = useState<number | null>(null); // the marker whose name is open
   const [renaming, setRenaming] = useState<string | null>(null); // a clip whose name is being changed
   // The library file whose waveform is shown below the timeline.
   const [views, setViews] = useState<{ id: string; color: number }[]>([]);
@@ -718,6 +721,7 @@ export function App() {
       setSavedClips(loadToken.saved ? clipsOf(stateRef.current) : []);
       setMetaDirty(false);
       void api?.get_metadata().then(setMetadata).catch(() => {}); // a project brings its own details
+      void api?.get_markers().then(setMarkers).catch(() => {});
     }
   }, [loadToken, api]);
 
@@ -787,7 +791,7 @@ export function App() {
     updatePrefs(prefsFromSettings(s));
     setExportOpen(false);
     const options = exportOptions(s);
-    if (scope === "timeline") return runExport((api) => api.export_audio(toDto(clips), s.format, s.speed, options));
+    if (scope === "timeline") return runExport((api) => api.export_audio(toDto(clips), s.format, s.speed, { ...options, chapters: markers.length > 0 }));
     return attempt(async () => {
       if (!api) return;
       const ids = state.sourceOrder;
@@ -805,6 +809,20 @@ export function App() {
         }
       });
     });
+  };
+
+  /** Markers are named points on the timeline; they stay at their time when the clips change. */
+  const changeMarkers = (next: Marker[]) => {
+    setMarkers([...next].sort((a, b) => a.time - b.time));
+    setMetaDirty(true);
+    void api?.set_markers(next).then(setMarkers).catch((error) => notify("error", errorMessage(error)));
+  };
+  const addMarker = () => {
+    const at = Math.round(stateRef.current.playhead * 1000) / 1000;
+    if (timelineDuration(clipsOf(stateRef.current)) <= 0) return;
+    if (markers.some((m) => Math.abs(m.time - at) < 0.05)) return notify("info", "There is already a marker here.");
+    changeMarkers([...markers, { time: at, name: `Marker ${markers.length + 1}` }]);
+    setMarkerEdit(markers.filter((m) => m.time < at).length); // its name can be changed right away
   };
 
   const closeDetails = useCallback(() => setDetailsOpen(false), []);
@@ -898,6 +916,7 @@ export function App() {
     // Space plays whatever the person is working with: the synced waveforms, else the timeline
     toggleLibrary,
     loop: () => setLooping((on) => !on),
+    marker: () => addMarker(),
     rename: () => {
       const [only] = stateRef.current.selected;
       if (only && stateRef.current.selected.length === 1) setRenaming(only);
@@ -934,7 +953,7 @@ export function App() {
       const run: Record<ShortcutId, () => void> = {
         play: a.space, slower: () => a.faster(false), faster: () => a.faster(true), split: a.split, remove: a.remove,
         copy: a.copy, cut: a.cut, paste: a.paste, undo: a.undo, redo: a.redo, save: a.save, open: a.open,
-        toggleLibrary: a.toggleLibrary, loop: a.loop, rename: a.rename, nudgeLeft: () => a.nudge(-1), nudgeRight: () => a.nudge(1),
+        toggleLibrary: a.toggleLibrary, loop: a.loop, rename: a.rename, marker: a.marker, nudgeLeft: () => a.nudge(-1), nudgeRight: () => a.nudge(1),
       };
       run[id]();
     };
@@ -1032,6 +1051,8 @@ export function App() {
         onOptions={() => setOptionsOpen(true)}
         splitKey={showCombo(keys.split)}
         looping={looping}
+        onMarker={addMarker}
+        markerKey={showCombo(keys.marker)}
         onLoop={() => setLooping((on) => !on)}
         loopKey={showCombo(keys.loop)}
         trimming={silence !== null}
@@ -1102,6 +1123,8 @@ export function App() {
           }}
           onSelect={(id, toggle) => dispatch({ type: "select", id, toggle })}
           onRename={setRenaming}
+          markers={markers}
+          onMarker={setMarkerEdit}
           onClearSelection={() => dispatch({ type: "clearSelection" })}
           onTrim={(id, edge, value) => dispatch({ type: "trim", id, edge, value })}
           onFade={(id, edge, seconds) => dispatch({ type: "fadeClip", id, edge, seconds })}
@@ -1163,6 +1186,23 @@ export function App() {
         </span>
         {hasTasks && <TasksBar tasks={tasks} onCancel={cancelTask} />}
       </footer>
+      {markerEdit !== null && markers[markerEdit] && (
+        <RenameDialog
+          heading="Marker"
+          fallback="Marker"
+          value={markers[markerEdit]!.name}
+          hint={`At ${formatTime(markers[markerEdit]!.time)}. In MP3 and M4A exports each marker starts a chapter.`}
+          onSave={(name) => {
+            changeMarkers(markers.map((m, i) => (i === markerEdit ? { ...m, name: name.trim() } : m)));
+            setMarkerEdit(null);
+          }}
+          onDelete={() => {
+            changeMarkers(markers.filter((_, i) => i !== markerEdit));
+            setMarkerEdit(null);
+          }}
+          onClose={() => setMarkerEdit(null)}
+        />
+      )}
       {renaming && clips.some((c) => c.id === renaming) && (
         <RenameDialog
           fallback={state.sources[clips.find((c) => c.id === renaming)!.source]?.name ?? "clip"}
@@ -1248,6 +1288,7 @@ export function App() {
           measuring={tasks.some((t) => t.kind === "measure")}
           onMeasure={measureLoudness}
           metadata={metadata}
+          markerCount={markers.length}
           onDetails={() => setDetailsOpen(true)}
           covered={detailsOpen}
           onExport={startExport}

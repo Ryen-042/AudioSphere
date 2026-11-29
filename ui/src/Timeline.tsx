@@ -4,7 +4,7 @@ import { clipDuration, clipStarts, nearestBoundary, setFades, timelineDuration, 
 import type { TrimEdge } from "./edit.ts";
 import { formatTime, tickInterval, tickLabel } from "./format.ts";
 import { peakRange } from "./waveform.ts";
-import type { Clip, Range, Source } from "./types.ts";
+import type { Clip, Marker, Range, Source } from "./types.ts";
 
 const RULER_H = 30;
 const MIN_TRACK_H = 110;
@@ -27,6 +27,9 @@ interface Props {
   onSelect(id: string, toggle: boolean): void;
   /** Opens the rename dialog for a clip. */
   onRename(id: string): void;
+  markers: Marker[];
+  /** Opens a marker's name (and delete) dialog. */
+  onMarker(index: number): void;
   onClearSelection(): void;
   onMove(id: string, toIndex: number): void;
   /** A part of the timeline was highlighted by dragging on the waveform. */
@@ -395,6 +398,22 @@ export function Timeline(p: Props) {
           title="Click or drag to move the playhead. With the keyboard: ← → 1 second (Shift 10 s), Home and End."
           onKeyDown={onRulerKey}
         >
+          {p.markers.map((m, i) => (
+            <button
+              key={`${i}-${m.time}`}
+              type="button"
+              className="marker"
+              style={{ left: m.time * pps }}
+              title={`${m.name || "Marker"} · ${formatTime(m.time)} (click: go there, double-click or Enter: rename or delete)`}
+              aria-label={`Marker ${m.name || i + 1} at ${formatTime(m.time)}`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => p.onSeek(m.time)}
+              onDoubleClick={() => p.onMarker(i)}
+              onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), p.onMarker(i))}
+            >
+              <span>{m.name}</span>
+            </button>
+          ))}
           {ticks.map((t) => (
             <div key={t} className="tick" style={{ left: t * pps }}>
               <span>{tickLabel(t, interval)}</span>

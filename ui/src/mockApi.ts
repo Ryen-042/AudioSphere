@@ -1,6 +1,6 @@
 /** Dev-only stand-in for the engine, so the UI can be run in a plain browser. */
 import type { Api, Prefs } from "./api.ts";
-import type { ClipDto, Metadata, GpuStatus, Hardware, IsolationMethod, JobState, Source } from "./types.ts";
+import type { ClipDto, Marker, Metadata, GpuStatus, Hardware, IsolationMethod, JobState, Source } from "./types.ts";
 
 let nextSource = 1;
 const sources = new Map<string, Source>();
@@ -43,6 +43,7 @@ const gpuState = (): GpuStatus => ({
   ],
   downloadMb: gpuInstalled ? 0 : 2300, neededMb: gpuInstalled ? 3100 : 5400, installedMb: 3100, freeMb: 30000,
 });
+let markers: Marker[] = [];
 const prefs: Prefs = {
   autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null,
   exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null, exportDetails: true,
@@ -261,6 +262,11 @@ export const mockApi: Api = {
 
   models_folder: () => delay("C:\\AudioSphere\\models\\separation"),
   open_models_folder: () => delay(undefined),
+  get_markers: () => delay(markers.map((m) => ({ ...m }))),
+  set_markers(next) {
+    markers = next.map((m) => ({ ...m })).sort((a, b) => a.time - b.time);
+    return delay(markers.map((m) => ({ ...m })));
+  },
   data_folder: () => delay("C:\Users\you\AppData\Local\AudioSphere"),
   open_data_folder: () => delay(undefined),
 

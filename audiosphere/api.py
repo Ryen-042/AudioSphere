@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import os
 import re
 import subprocess
@@ -60,6 +61,8 @@ _AUDIO_TYPES = (
     "All files (*.*)",
 )
 _PROJECT_TYPES = ("AudioSphere project (*.asproj)",)
+MAX_MARKERS = 200
+
 _IMAGE_TYPES = ("Pictures (*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif)", "All files (*.*)")
 _MAX_PICTURE_FILE = 30_000_000
 
@@ -110,6 +113,7 @@ class Api:
         self._meta_fields = tags.empty_fields()
         self._meta_cover: bytes | None = None
         self._meta_from: str | None = None  # the file they were taken from
+        self._markers: list[dict[str, Any]] = []  # named points on the timeline (chapters)
         self._tag_lines: dict[str, str] = {}  # source id -> "Title \u2014 Artist" of an imported file
 
     def _attach(self, window: webview.Window) -> None:
@@ -432,6 +436,33 @@ class Api:
             self._meta_fields, self._meta_cover, self._meta_from = clean, picture, self._names.get(source_id)
         return self.get_metadata()
 
+    @staticmethod
+    def _check_markers(raw: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw, list) or len(raw) > MAX_MARKERS:
+            raise ValueError("The markers are malformed.")
+        found: list[dict[str, Any]] = []
+        for item in raw:
+            time = item.get("time") if isinstance(item, dict) else None
+            name = item.get("name", "") if isinstance(item, dict) else None
+            if (isinstance(time, bool) or not isinstance(time, (int, float)) or not math.isfinite(time)
+                    or not 0 <= time <= 1e6 or not isinstance(name, str) or len(name) > 120):
+                raise ValueError("A marker needs a time and a name of at most 120 characters.")
+            found.append({"time": round(float(time), 3), "name": name.strip()})
+        found.sort(key=lambda m: m["time"])
+        return [m for i, m in enumerate(found) if i == 0 or m["time"] - found[i - 1]["time"] >= 0.01]
+
+    def get_markers(self) -> list[dict[str, Any]]:
+        """The markers: ``{"time": seconds on the timeline, "name": text}``, in time order."""
+        with self._lock:
+            return [dict(m) for m in self._markers]
+
+    def set_markers(self, markers: Any) -> list[dict[str, Any]]:
+        """Replaces the markers (they become chapters in MP3 and M4A exports)."""
+        clean = self._check_markers(markers)
+        with self._lock:
+            self._markers = clean
+        return self.get_markers()
+
     def remove_cover(self) -> dict[str, Any]:
         with self._lock:
             self._meta_cover = None
@@ -625,6 +656,15 @@ class Api:
         with self._lock:
             return dict(self._meta_fields), self._meta_cover
 
+    def _chapters(self, options: Any, clips: list[Clip], speed: float, source_id: str | None) -> list[tuple[float, str]]:
+        """The markers inside the exported timeline, as chapters of the (faster) result."""
+        if source_id is not None or not (isinstance(options, dict) and options.get("chapters")):
+            return []
+        length = sum(c.duration for c in clips)
+        with self._lock:
+            marks = [dict(m) for m in self._markers]
+        return [(m["time"] / speed, m["name"] or f"Chapter {i + 1}") for i, m in enumerate(marks) if m["time"] < length - 0.05]
+
     def _start_export(self, clips: Any, fmt: str, path: str, speed: float = 1.0,
                       options: Any = None, source_id: str | None = None) -> str:
         speed = render.check_speed(speed)
@@ -632,9 +672,10 @@ class Api:
         sources = self._sources_snapshot()
         parsed = self._with_dry(parse_clips(clips, sources), self._origins())
         fields, cover = self._export_details(options, source_id)
+        chapters = self._chapters(options, parsed, speed, source_id)
 
         def work(job):
-            render.render(parsed, sources, path, fmt, job, speed, loudness, mono, bitrate, fields, cover)
+            render.render(parsed, sources, path, fmt, job, speed, loudness, mono, bitrate, fields, cover, chapters)
             return {"path": path}
 
         return self._jobs.start("export", work)
@@ -1015,6 +1056,7 @@ class Api:
             self._origin, self._offset, self._parent = {}, {}, {}
             self._next_id = 1
             self._meta_fields, self._meta_cover, self._meta_from = tags.empty_fields(), None, None
+            self._markers = []
             self._tag_lines = {}
         self._session, self._dirty = None, False
         return True
@@ -1063,6 +1105,7 @@ class Api:
                 "cover": base64.b64encode(self._meta_cover).decode("ascii") if self._meta_cover else None,
                 "from": self._meta_from,
             },
+            "markers": [dict(m) for m in self._markers],
         }
 
     def _write_project(self, clips: Any, path: str) -> None:
@@ -1201,6 +1244,10 @@ class Api:
         clips = document.get("clips")
         parse_clips(clips, {i: s for i, (s, _) in staged.items()})
         details = self._parse_details(document.get("metadata"))
+        try:
+            markers = self._check_markers(document.get("markers", []))
+        except ValueError:
+            markers = []  # a damaged list does not stop the project opening
 
         with self._lock:
             self._sources = {i: s for i, (s, _) in staged.items()}
@@ -1208,6 +1255,7 @@ class Api:
             self._origin = origins
             self._parent = parents
             self._meta_fields, self._meta_cover, self._meta_from = details
+            self._markers = markers
             self._tag_lines = {}
             self._offset = {v: o for v, o in offsets.items() if v in origins}
             self._next_id = highest + 1
@@ -1216,5 +1264,6 @@ class Api:
         loaded_project = {
             "sources": [self._info(s) for s, _ in staged.values()],
             "clips": clips,
+            "markers": [dict(m) for m in markers],
         }
         return adopt(loaded_project) if adopt else loaded_project

@@ -29,6 +29,8 @@ interface Props {
   onMeasure(): void;
   /** The details (title, cover...) the timeline's export writes, and a way to change them. */
   metadata: Metadata;
+  /** How many markers the timeline has (they become chapters in MP3 and M4A). */
+  markerCount: number;
   onDetails(): void;
   /** Another dialog is open on top: Escape belongs to it. */
   covered: boolean;
@@ -191,6 +193,14 @@ export function ExportDialog(p: Props) {
               </button>
             )}
           </div>
+        )}
+
+        {scope === "timeline" && p.markerCount > 0 && (
+          <p className="muted">
+            {settings.format === "mp3" || settings.format === "m4a"
+              ? `The ${p.markerCount} marker${p.markerCount === 1 ? "" : "s"} become chapters in the file.`
+              : `The ${p.markerCount} marker${p.markerCount === 1 ? " is" : "s are"} not written: only MP3 and M4A files keep chapters.`}
+          </p>
         )}
 
         {scope === "timeline" && (

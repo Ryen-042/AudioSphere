@@ -77,6 +77,9 @@ interface Props {
   /** The keys that split, as shown. */
   splitKey: string;
   /** Repeat playback: on or off, and the keys that switch it. */
+  /** Adds a marker at the playhead, and the keys for it. */
+  onMarker(): void;
+  markerKey: string;
   looping: boolean;
   onLoop(): void;
   loopKey: string;
@@ -512,6 +515,10 @@ export function Toolbar(p: Props) {
             title={`Repeat the highlighted part, else the selected clips, else everything (${p.loopKey})`}
           >
             <Icon name="loop" /> Loop
+          </button>
+          <button type="button" className="btn" disabled={!p.hasClips} onClick={p.onMarker}
+            title={`Put a named marker at the playhead (${p.markerKey}). MP3 and M4A exports keep markers as chapters.`}>
+            <Icon name="flag" /> Marker
           </button>
         </div>
         <span className="tgroup-label" aria-hidden="true">Play</span>

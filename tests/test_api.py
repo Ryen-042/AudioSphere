@@ -8,6 +8,7 @@ import pytest
 import soundfile
 
 from audiosphere.api import Api
+from audiosphere.engine.project import Clip
 from conftest import ramp
 
 
@@ -1138,3 +1139,18 @@ def test_clip_names_are_checked(api, imported):
     for bad in (5, "x" * 121):
         with pytest.raises(ValueError):
             parse_clips([full_clip(imported, name=bad)], sources)
+
+
+def test_markers_are_checked_sorted_and_saved_in_projects(api, imported, tmp_path):
+    assert api.set_markers([{"time": 5, "name": " B "}, {"time": 1.23456, "name": "A"}, {"time": 5.004, "name": "dup"}]) == [
+        {"time": 1.235, "name": "A"}, {"time": 5.0, "name": "B"}]
+    for bad in ([{"time": -1, "name": "x"}], [{"time": 1, "name": 3}], "x", [{"time": float("nan"), "name": ""}],
+                [{"time": 1, "name": "x"}] * 201):
+        with pytest.raises(ValueError):
+            api.set_markers(bad)
+    assert len(api.get_markers()) == 2  # a refused request changes nothing
+    document = api._document([full_clip(imported)], api._sources_snapshot())
+    assert document["markers"] == api.get_markers()
+    chapters = api._chapters({"chapters": True}, [Clip(imported["id"], 0.0, 2.0)], 2.0, None)
+    assert chapters == [(0.6175, "A")]  # B is past the end of the timeline
+    assert api._chapters({}, [Clip(imported["id"], 0.0, 2.0)], 1.0, None) == []

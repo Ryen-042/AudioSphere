@@ -33,6 +33,8 @@ _BLOCK_SECONDS = 5.0
 
 # format -> (ffmpeg muxer, encoder args). The muxer is explicit because the
 # file is written as "<name>.part" and renamed once complete.
+CHAPTER_FORMATS = ("mp3", "m4a")  # the formats that keep chapters
+
 FORMATS: dict[str, tuple[str, list[str]]] = {
     "wav": ("wav", ["-c:a", "pcm_s16le"]),
     # internal: lossless intermediate for combined clips (not offered for export)
@@ -53,13 +55,30 @@ BITRATES = ("64k", "96k", "128k", "192k", "256k", "320k")
 _LOSSY = {"mp3": "libmp3lame", "m4a": "aac", "ogg": "libvorbis"}
 
 
+BACKSLASH = chr(92)
+
+
+def chapter_file(chapters: Sequence[tuple[float, str]], duration: float) -> str:
+    """An ffmpeg metadata file listing chapters (start in seconds, title): each lasts until
+    the next starts, the last until ``duration``."""
+    def escape(text: str) -> str:
+        text = text.replace(chr(13), " ").replace(chr(10), " ")
+        return "".join(BACKSLASH + c if c in "=;#" + BACKSLASH else c for c in text)
+    lines = [";FFMETADATA1"]
+    for i, (start, title) in enumerate(chapters):
+        end = chapters[i + 1][0] if i + 1 < len(chapters) else duration
+        lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={round(start * 1000)}", f"END={max(round(end * 1000), round(start * 1000) + 1)}",
+                  f"title={escape(title)}"]
+    return chr(10).join(lines) + chr(10)
+
+
 def check_options(raw: object) -> tuple[float | None, bool, str | None]:
     """Checks the export options the UI sends: ``{"loudness": LUFS or None, "mono":
     bool, "bitrate": "128k" or None, "details": bool}`` (``details``, whether to write the title,
     cover and so on, is read by the caller). Returns (loudness, mono, bitrate)."""
     if raw is None:
         return None, False, None
-    if not isinstance(raw, dict) or not set(raw) <= {"loudness", "mono", "bitrate", "details"}:
+    if not isinstance(raw, dict) or not set(raw) <= {"loudness", "mono", "bitrate", "details", "chapters"}:
         raise ValueError("The export options are malformed.")
     loudness, mono, bitrate = raw.get("loudness"), raw.get("mono", False), raw.get("bitrate")
     if loudness is not None and (isinstance(loudness, bool) or not isinstance(loudness, (int, float))
@@ -219,13 +238,14 @@ def render(clips: list[Clip], sources: Mapping[str, Source], out_path: str,
            fmt: str, job: Job | None = None, speed: float = 1.0,
            loudness: float | None = None, mono: bool = False,
            bitrate: str | None = None, tags: Mapping[str, str] | None = None,
-           cover: bytes | None = None) -> str:
+           cover: bytes | None = None, chapters: Sequence[tuple[float, str]] | None = None) -> str:
     """Writes the clips, in order, to ``out_path`` and returns that path. The
     result plays ``speed`` times faster (same pitch) and is that much shorter.
     With ``loudness`` (LUFS) the level is measured first and then set to that
     value; ``mono`` mixes both channels into one; ``bitrate`` fixes a lossy format's.
     ``tags`` (see ``tags.FIELDS``) and a JPEG ``cover`` are written into the file where the
-    format has a place for them (WAV keeps the text but no picture)."""
+    format has a place for them (WAV keeps the text but no picture). ``chapters`` (start in
+    seconds of the result, title) are written where the format keeps them (MP3, M4A)."""
     if fmt not in FORMATS:
         raise ValueError(f"Unsupported format {fmt!r}.")
     speed = check_speed(speed)
@@ -236,15 +256,21 @@ def render(clips: list[Clip], sources: Mapping[str, Source], out_path: str,
     if loudness is not None:  # two passes: measure, then encode at the right level
         stats = _measure(clips, sources, rate, channels, speed, mono, job, 0.0, 0.45)
         norm, low = _loudnorm(loudness, stats), 0.5
-    picture = tempfile.TemporaryDirectory(prefix="audiosphere-cover-") if (
-        cover is not None and fmt in tagging.ATTACHED_COVER) else None
+    with_cover = cover is not None and fmt in tagging.ATTACHED_COVER
+    with_chapters = bool(chapters) and fmt in CHAPTER_FORMATS
+    picture = tempfile.TemporaryDirectory(prefix="audiosphere-cover-") if (with_cover or with_chapters) else None
     try:
         cover_input: list[str] = []
-        if picture is not None:  # the cover is the encoder's second input
+        if picture is not None and with_cover:  # the cover is the encoder's second input
             cover_path = os.path.join(picture.name, "cover.jpg")
             with open(cover_path, "wb") as handle:
                 handle.write(cover or b"")
             cover_input = ["-i", cover_path, *tagging.cover_map_args(fmt)]
+        if picture is not None and with_chapters:  # chapters are the last input
+            chapter_path = os.path.join(picture.name, "chapters.txt")
+            with open(chapter_path, "w", encoding="utf-8") as handle:
+                handle.write(chapter_file(chapters or [], total_frames(clips, rate) / rate / speed))
+            cover_input += ["-f", "ffmetadata", "-i", chapter_path, "-map_chapters", "2" if with_cover else "1"]
         command = [tool("ffmpeg"), "-v", "error", "-nostdin", "-y", *_input_args(rate, channels), *cover_input,
                    *_filter_args(speed, channels, mono, rate, norm), *codec_args(fmt, bitrate),
                    *tagging.metadata_args(fmt, tags or {}, cover), "-f", muxer, partial]

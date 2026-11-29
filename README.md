@@ -181,6 +181,14 @@ and the original and every result open side by side in the sync viewer, with a *
   keeps the text but has no place for a cover or the album artist. A cover is always stored as a JPEG of at most 1000 px, so
   project files stay small. `audiosphere/engine/tags.py` reads and builds all of this; an unreadable tag is left empty.
 
+## Names, markers, loop and keys
+
+- **Clip names:** double-click a clip (or select it and press F2) to give it a name; empty goes back to the file's name.
+- **Markers:** press M (or the Marker button) to put a named point on the ruler. Click one to go there; double-click or Enter renames or deletes it. Markers stay at their time when you edit the clips. MP3 and M4A exports write them as chapters (other formats cannot hold chapters).
+- **Loop:** the Loop button (L) repeats the highlighted part, else the selected clips, else everything.
+- **Options:** theme, starting values for export and the silence trimmer, every keyboard shortcut (rebindable), and the data and model folders.
+- **Keyboard:** Tab stays inside a dialog; ← → move between clips, and the ruler is a slider (← → 1 s, Shift 10 s).
+
 ## Package
 
 ```powershell

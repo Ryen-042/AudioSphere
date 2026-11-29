@@ -87,12 +87,20 @@ export interface Metadata {
 }
 
 /** What the engine is told besides the format and speed. */
+/** A named point on the timeline; MP3 and M4A exports keep the markers as chapters. */
+export interface Marker {
+  time: number;
+  name: string;
+}
+
 export interface ExportOptions {
   loudness: number | null;
   mono: boolean;
   bitrate: string | null;
   /** Write the title, artist, cover and so on into the file. */
   details: boolean;
+  /** Write the markers as chapters (MP3 and M4A keep them). */
+  chapters?: boolean;
 }
 
 export interface ExportPreset {

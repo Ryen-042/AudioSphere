@@ -65,6 +65,10 @@ kbd {
   display: flex; flex-direction: column; gap: 6px;
   padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
 }
+.ruler { position: relative; }
+.marker { position: absolute; top: 0; bottom: 0; z-index: 3; padding: 0 0 0 5px; border: 0; border-left: 2px solid var(--playhead); background: transparent; color: var(--playhead); font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap; max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.marker span { background: var(--panel); padding: 0 3px; border-radius: 3px; }
+.marker:hover span, .marker:focus-visible span { background: var(--accent-soft); color: var(--text); }
 .tgroup { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
 .tgroup + .tgroup { padding-left: 14px; border-left: 1px solid var(--border); }
 .tgroup-items { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
