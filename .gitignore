@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+ui/dist/
+spike/.venv/
+spike/*.wav
+.pytest_cache/
+build/
+dist/
+listening-test/
+models/
+build_log.txt

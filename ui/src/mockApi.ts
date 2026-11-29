@@ -1,0 +1,221 @@
+/** Dev-only stand-in for the engine, so the UI can be run in a plain browser. */
+import type { Api } from "./api.ts";
+import type { ClipDto, GpuStatus, Hardware, IsolationMethod, JobState, Source } from "./types.ts";
+
+let nextSource = 1;
+const sources = new Map<string, Source>();
+const jobs = new Map<string, { started: number; seconds: number; kind: JobState["kind"]; cancelled: boolean; result: unknown }>();
+let nextJob = 1;
+
+const builtIn = { custom: false, problem: null };
+const methods: IsolationMethod[] = [
+  {
+    ...builtIn, id: "clean-voice", name: "Clean voice", summary: "Keeps the main speaker, removes everything else.",
+    does: "Treats everything except the foreground voice as noise.", pros: ["Made for speech"],
+    cons: ["Removes a singer too"], cpuSecondsPerSecond: 9.7, outputs: ["voice", "background"],
+  },
+  {
+    ...builtIn, id: "separate-best", name: "Separate vocals – best quality", summary: "Splits a song into the singer and the music.",
+    does: "A stem-separation model trained on songs.", pros: ["Best separation"],
+    cons: ["Large model file"], cpuSecondsPerSecond: 4.9, outputs: ["vocals", "music"],
+  },
+  {
+    ...builtIn, id: "separate-fast", name: "Separate vocals – faster", summary: "Splits a song into the singer and the music.",
+    does: "A smaller stem-separation model.", pros: ["Faster"],
+    cons: ["Slightly less clean"], cpuSecondsPerSecond: 2.9, outputs: ["vocals", "music"],
+  },
+];
+methods.push({
+  id: "custom:my-model.onnx", name: "Custom – my-model", summary: "A model you added (my-model.onnx); not tested yet.",
+  does: "A stem-separation model from the models folder.", pros: [],
+  cons: ["Not tested yet: its speed is unknown and it may not work in this app"],
+  cpuSecondsPerSecond: null, outputs: ["vocals", "music"], custom: true, problem: null,
+});
+let gpuInstalled = false;
+const gpuState = (): GpuStatus => ({
+  card: "NVIDIA GeForce RTX 4090", driver: "610.88", cudaVersion: "13.4", supported: true, reason: null,
+  installed: gpuInstalled, working: gpuInstalled, cuda: gpuInstalled ? true : null, device: gpuInstalled ? "NVIDIA GeForce RTX 4090" : null,
+  useGpu: true, active: false, needsRestart: gpuInstalled,
+  downloadsPath: "C:\\Users\\you\\AppData\\Local\\AudioSphere\\gpu\\downloads", runtimePath: "C:\\runtime",
+  files: [
+    { name: "torch-2.15.0+cu132-cp312-cp312-win_amd64.whl", sizeMb: 2108, present: gpuInstalled },
+    { name: "onnxruntime_gpu-1.32.0-cp312-cp312-win_amd64.whl", sizeMb: 158, present: gpuInstalled },
+  ],
+  downloadMb: gpuInstalled ? 0 : 2300, neededMb: gpuInstalled ? 3100 : 5400, installedMb: 3100, freeMb: 30000,
+});
+const outputsOf = (method: string) => methods.find((m) => m.id === method)?.outputs ?? methods[0]!.outputs;
+
+function makeSource(name: string, duration: number, channels = 2, origin: string | null = null, generated = false): Source {
+  const source = { id: `s${nextSource++}`, name, duration, sampleRate: 48000, channels, origin, originOffset: 0, generated };
+  sources.set(source.id, source);
+  return source;
+}
+
+/** A real (quiet sine) WAV so the player is exercised without the engine. */
+function sineWavUrl(seconds: number, hz: number): string {
+  const rate = 8000;
+  const frames = Math.max(1, Math.round(seconds * rate));
+  const buffer = new ArrayBuffer(44 + frames * 2);
+  const view = new DataView(buffer);
+  const text = (at: number, s: string) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); view.setUint32(4, 36 + frames * 2, true); text(8, "WAVE"); text(12, "fmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true); text(36, "data"); view.setUint32(40, frames * 2, true);
+  for (let i = 0; i < frames; i++) view.setInt16(44 + i * 2, Math.sin((2 * Math.PI * hz * i) / rate) * 3000, true);
+  return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+}
+
+const delay = <T,>(value: T, ms = 60) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
+
+export const mockApi: Api = {
+  hardware: () => delay<Hardware>({ device: "cpu", name: "CPU" }),
+
+  set_preview(clips: ClipDto[], mode) {
+    const seconds = clips.reduce((sum, c) => sum + (c.end - c.start), 0);
+    return delay(sineWavUrl(seconds, mode === "original" ? 220 : 440), 20);
+  },
+
+  import_audio: () =>
+    delay({
+      sources: [makeSource("interview.wav", 42.5), makeSource("intro-music.mp3", 18.2)],
+      errors: [],
+    }),
+
+  get_peaks(id) {
+    const duration = sources.get(id)?.duration ?? 1;
+    const seed = Number(id.slice(1)) * 1.7;
+    const out: number[] = [];
+    for (let i = 0; i < duration * 100; i++) {
+      const t = i / 100;
+      const envelope = 0.12 + 0.7 * Math.abs(Math.sin(t * 2.3 + seed)) * Math.abs(Math.sin(t * 0.41 + seed * 2));
+      const jitter = 0.75 + 0.25 * Math.sin(i * 12.9898);
+      out.push(-envelope * jitter, envelope * (1.05 - 0.2 * Math.abs(Math.sin(i * 4.1))));
+    }
+    return delay(out);
+  },
+
+  get_job(id) {
+    const job = jobs.get(id);
+    if (!job) return Promise.reject(new Error(`Unknown job ${id}`));
+    const progress = Math.min((Date.now() - job.started) / (job.seconds * 1000), 1);
+    const status: JobState["status"] = job.cancelled ? "cancelled" : progress >= 1 ? "done" : "running";
+    return delay({
+      id,
+      kind: job.kind,
+      status,
+      stage: job.kind === "isolate" ? "Isolating" : job.kind === "benchmark" ? "Testing" : "Exporting",
+      progress,
+      etaSeconds: progress > 0.05 ? (job.seconds * (1 - progress)) : null,
+      error: null,
+      result: status === "done" ? job.result : null,
+    }, 10);
+  },
+
+  cancel_job(id) {
+    const job = jobs.get(id);
+    if (job) job.cancelled = true;
+    return delay(undefined);
+  },
+
+  export_source(sourceId: string, format, speed) {
+    return this.export_audio([{ source: sourceId, start: 0, end: 1, gainDb: 0, wet: 1 }], format, speed);
+  },
+
+  export_audio(_clips: ClipDto[], format) {
+    const id = `j${nextJob++}`;
+    jobs.set(id, { started: Date.now(), seconds: 2, kind: "export", cancelled: false, result: { path: `C:\\Users\\you\\Music\\AudioSphere export.${format}` } });
+    return delay(id);
+  },
+
+  combine_clips(clips) {
+    const id = `j${nextJob++}`;
+    const length = clips.reduce((sum, c) => sum + (c.end - c.start), 0);
+    jobs.set(id, {
+      started: Date.now(), seconds: 2, kind: "combine", cancelled: false,
+      result: { source: makeSource("Combined 1", length, 1, null, true) },
+    });
+    return delay(id);
+  },
+
+  isolation_methods: () => delay(methods.map((m) => ({ ...m }))),
+
+  gpu_status: () => delay(gpuState()),
+  gpu_install() {
+    const id = `j${nextJob++}`;
+    jobs.set(id, { started: Date.now(), seconds: 3, kind: "download", cancelled: false, result: { found: { cuda: true } } });
+    gpuInstalled = true;
+    return delay(id);
+  },
+  gpu_set_enabled: () => delay(undefined),
+  gpu_remove() { gpuInstalled = false; return delay(undefined); },
+  gpu_delete_downloads: () => delay(undefined),
+  open_gpu_downloads: () => delay(undefined),
+  restart_app: () => delay(undefined),
+  remove_source: () => delay(undefined),
+
+  models_folder: () => delay("C:\\AudioSphere\\models\\separation"),
+  open_models_folder: () => delay(undefined),
+
+  benchmark_model(_sourceId, method) {
+    const id = `j${nextJob++}`;
+    const target = methods.find((m) => m.id === method);
+    if (target) {
+      Object.assign(target, {
+        name: "Custom – my-model", cpuSecondsPerSecond: 3.4,
+        summary: "A model you added (my-model.onnx): splits a song into vocals and music.",
+        pros: ["Faster than best quality (3.4 vs 4.9 s per second of audio)", "Small model file (64 MB)"],
+        cons: ["Separation quality is not rated by the app: listen to the result first"],
+      });
+    }
+    jobs.set(id, { started: Date.now(), seconds: 3, kind: "benchmark", cancelled: false, result: { methods: methods.map((m) => ({ ...m })) } });
+    return delay(id);
+  },
+
+  description_prompt: (method) => delay(`(mock prompt for ${method})`),
+
+  apply_description(method, reply) {
+    const target = methods.find((m) => m.id === method);
+    if (!target) return Promise.reject(new Error("Unknown isolation method."));
+    if (!reply.includes("{")) return Promise.reject(new Error("There is no JSON in that text. Paste the AI's whole reply."));
+    Object.assign(target, { name: "Custom – from AI" });
+    return delay(methods.map((m) => ({ ...m })));
+  },
+
+  preview_layers: (_layers, duration) => delay(sineWavUrl(duration, 330), 20),
+
+  preview_source(sourceId) {
+    return delay(sineWavUrl(sources.get(sourceId)?.duration ?? 2, 330), 20);
+  },
+
+  isolate_parts(parts, method) {
+    const [wanted, removed] = outputsOf(method);
+    const id = `j${nextJob++}`;
+    const made = parts.map((part) => {
+      const name = sources.get(part.source)?.name ?? "audio";
+      const length = part.end - part.start;
+      return {
+        voice: makeSource(`${name} [part] (${wanted})`, length, 1, part.source, true),
+        background: makeSource(`${name} [part] (${removed})`, length, 1, null, true),
+      };
+    });
+    jobs.set(id, { started: Date.now(), seconds: 4, kind: "isolate", cancelled: false, result: { parts: made } });
+    return delay(id);
+  },
+
+  isolate(sourceId, method) {
+    const [wanted, removed] = outputsOf(method);
+    const source = sources.get(sourceId);
+    const id = `j${nextJob++}`;
+    const result = {
+      voice: makeSource(`${source?.name ?? "audio"} (${wanted})`, source?.duration ?? 1, 1, sourceId, true),
+      background: makeSource(`${source?.name ?? "audio"} (${removed})`, source?.duration ?? 1, 1, null, true),
+    };
+    jobs.set(id, { started: Date.now(), seconds: 6, kind: "isolate", cancelled: false, result });
+    return delay(id);
+  },
+
+  save_project: () => delay("C:\\Users\\you\\Documents\\Untitled.asproj"),
+  open_project: () => delay(null),
+  relink: () => delay({ missing: [] }),
+};

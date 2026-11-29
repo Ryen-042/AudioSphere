@@ -1,0 +1,27 @@
+AudioSphere bundles the following third-party software.
+
+Voice Isolator (inworld-ai/voice-isolator) - model weights and library
+  Apache License 2.0. https://github.com/inworld-ai/voice-isolator
+
+FFmpeg (ffmpeg.exe, ffprobe.exe, in the bin folder)
+  A static "full" build from gyan.dev (https://www.gyan.dev/ffmpeg/builds/),
+  configured with --enable-gpl and --enable-version3, so it is distributed
+  under the GNU General Public License v3 or later. AudioSphere runs it as
+  separate programs and does not link to it. The FFmpeg source code and the
+  build configuration are available at https://ffmpeg.org/ and
+  https://www.gyan.dev/ffmpeg/builds/ . FFmpeg is a trademark of Fabrice Bellard.
+
+audio-separator (nomadkaraoke/python-audio-separator) - runs the vocal/music models
+  MIT License. https://github.com/nomadkaraoke/python-audio-separator
+
+Vocal/music separation models (in models/separation)
+  Kim_Vocal_2.onnx (MDX-Net, from the Ultimate Vocal Remover community models) and
+  vocals_mel_band_roformer.ckpt (MelBand RoFormer, by Kimberley Jensen). Community
+  checkpoints; their licences were not stated where they were downloaded and have not
+  been verified. They are included for the owner's personal use. Check the licence
+  before distributing this package to others.
+
+PyTorch (BSD-3-Clause), NumPy (BSD-3-Clause), Numba and llvmlite (BSD-2-Clause),
+SoundFile / libsndfile (BSD-3-Clause / LGPL-2.1), pywebview (BSD-3-Clause),
+safetensors (Apache-2.0), React (MIT), and their dependencies are included under
+their own licenses. Microsoft Edge WebView2 is a system component.

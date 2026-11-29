@@ -1,0 +1,665 @@
+import json
+import threading
+import time
+
+import numpy as np
+import pytest
+import soundfile
+
+from audiosphere.api import Api
+from conftest import ramp
+
+
+class FakeIsolator:
+    """Stands in for the model: voice = input, background = silence."""
+
+    def __init__(self, gate: threading.Event | None = None):
+        self.gate = gate
+
+    def run(self, source, voice_path, background_path, job, start=0.0,
+            end=None):
+        job.report(0.1, "Isolating")
+        if self.gate is not None:
+            while not self.gate.wait(0.02):
+                job.report(0.5)  # raises once cancelled
+        data, rate = soundfile.read(source.path, dtype="float32")
+        data = data[round(start * rate):None if end is None else round(end * rate)]
+        soundfile.write(voice_path, data * 0.5, rate, subtype="FLOAT")
+        soundfile.write(background_path, np.zeros_like(data), rate,
+                        subtype="FLOAT")
+        return {"voice": voice_path, "background": background_path}
+
+
+class FakeSeparator:
+    """Stands in for the stem models: vocals = half the input, music = the rest."""
+
+    def __init__(self):
+        self.calls = []
+
+    def load(self, model_file):
+        pass
+
+    def run(self, model_file, source, vocals_path, music_path, job, start=0.0,
+            end=None):
+        self.calls.append((model_file, start, end))
+        job.report(0.5, "Separating")
+        time.sleep(0.2)  # a real model takes time; a speed of 0 would mean "not measured"
+        data, rate = soundfile.read(source.path, dtype="float32")
+        data = data[round(start * rate):None if end is None else round(end * rate)]
+        soundfile.write(vocals_path, data * 0.5, rate, subtype="FLOAT")
+        soundfile.write(music_path, data * 0.5, rate, subtype="FLOAT")
+        return {"voice": vocals_path, "background": music_path}
+
+
+def wait(api, job_id, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        state = api.get_job(job_id)
+        if state["status"] != "running":
+            return state
+        time.sleep(0.02)
+    raise AssertionError("job did not finish")
+
+
+@pytest.fixture
+def api(tmp_path):
+    return Api(isolator=FakeIsolator(), models_dir=tmp_path / "models")
+
+
+@pytest.fixture
+def imported(api, make_source):
+    source = make_source(ramp(2.0), name="talk.wav")
+    result = api._import_paths([source.path])
+    return result["sources"][0]
+
+
+def full_clip(info, **kw):
+    return {"source": info["id"], "start": 0.0, "end": info["duration"],
+            "gainDb": 0.0, **kw}
+
+
+def test_import_reports_info_and_errors(api, make_source, tmp_path):
+    good = make_source(ramp(1.0), name="a.wav")
+    bad = tmp_path / "b.txt"
+    bad.write_text("nope")
+    result = api._import_paths([good.path, str(bad)])
+    assert [s["name"] for s in result["sources"]] == ["a.wav"]
+    assert result["sources"][0]["duration"] == pytest.approx(1.0, abs=1e-3)
+    assert len(result["errors"]) == 1 and "b.txt" in result["errors"][0]
+
+
+def test_importing_the_same_file_twice_reuses_the_source(api, make_source):
+    source = make_source(ramp(1.0))
+    first = api._import_paths([source.path])["sources"][0]
+    second = api._import_paths([source.path])["sources"][0]
+    assert first["id"] == second["id"]
+
+
+def test_peaks_and_unknown_ids(api, imported):
+    assert len(api.get_peaks(imported["id"])) == pytest.approx(400, abs=4)
+    with pytest.raises(ValueError):
+        api.get_peaks("s999")
+    with pytest.raises(ValueError):
+        api._start_export([{"source": "s999", "start": 0, "end": 1}], "wav",
+                          "x.wav")
+
+
+def test_export_job_writes_the_file(api, imported, tmp_path):
+    out = str(tmp_path / "out.wav")
+    job = api._start_export([full_clip(imported)], "wav", out)
+    state = wait(api, job)
+    assert state["status"] == "done" and state["result"] == {"path": out}
+    assert state["progress"] == 1.0
+    assert soundfile.info(out).duration == pytest.approx(2.0, abs=0.01)
+
+
+def test_export_validates_before_starting(api, imported, tmp_path):
+    with pytest.raises(ValueError):
+        api._start_export([full_clip(imported, gainDb=99)], "wav",
+                          str(tmp_path / "x.wav"))
+
+
+def test_failed_export_reports_the_error(api, imported, tmp_path):
+    job = api._start_export([full_clip(imported)], "wav",
+                            str(tmp_path / "missing-dir" / "x.wav"))
+    state = wait(api, job)
+    assert state["status"] == "error" and state["error"]
+
+
+def test_isolation_registers_voice_and_background(api, imported):
+    state = wait(api, api.isolate(imported["id"]))
+    assert state["status"] == "done"
+    voice, background = state["result"]["voice"], state["result"]["background"]
+    assert voice["name"] == "talk.wav (voice)"
+    assert background["name"] == "talk.wav (background)"
+    assert api.get_peaks(voice["id"])  # usable like any other source
+
+
+def pcm(url):
+    import http.client
+    from urllib.parse import urlparse
+    parts = urlparse(url)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=30)
+    conn.request("GET", parts.path)
+    data = conn.getresponse().read()
+    conn.close()
+    return np.frombuffer(data[44:], dtype="<i2").astype(float)
+
+
+def test_isolated_voice_remembers_its_origin(api, imported):
+    assert imported["origin"] is None
+    result = wait(api, api.isolate(imported["id"]))["result"]
+    assert result["voice"]["origin"] == imported["id"]
+    assert result["background"]["origin"] is None
+
+
+def test_ab_preview_swaps_voice_for_original(api, imported):
+    result = wait(api, api.isolate(imported["id"]))["result"]
+    clips = [full_clip(result["voice"], gainDb=0.0)]
+    processed = pcm(api.set_preview(clips, "processed"))
+    original = pcm(api.set_preview(clips, "original"))
+    assert len(processed) == len(original) > 90000
+    # the fake isolator halves the level, so processed is half the original
+    ratio = np.abs(processed).max() / np.abs(original).max()
+    assert ratio == pytest.approx(0.5, abs=0.01)
+    # a clip that was never isolated is unaffected by the mode
+    plain = [full_clip(imported)]
+    assert np.array_equal(pcm(api.set_preview(plain, "processed")),
+                          pcm(api.set_preview(plain, "original")))
+
+
+def test_voice_mix_blends_toward_the_original(api, imported):
+    voice = wait(api, api.isolate(imported["id"]))["result"]["voice"]
+    original = pcm(api.set_preview([full_clip(imported)], "processed"))
+
+    def peak(wet, mode="processed"):
+        clips = [full_clip(voice, wet=wet)]
+        return np.abs(pcm(api.set_preview(clips, mode))).max() / np.abs(original).max()
+
+    assert peak(1.0) == pytest.approx(0.5, abs=0.01)    # all voice (fake: half level)
+    assert peak(0.5) == pytest.approx(0.75, abs=0.01)   # half voice, half original
+    assert peak(0.0) == pytest.approx(1.0, abs=0.01)    # all original
+    assert peak(0.5, "original") == pytest.approx(1.0, abs=0.01)  # A side ignores the mix
+    # a clip that was never isolated has nothing to blend with
+    assert np.array_equal(pcm(api.set_preview([full_clip(imported, wet=0.0)], "processed")),
+                          original)
+
+
+def test_preview_validates_its_input(api, imported):
+    with pytest.raises(ValueError):
+        api.set_preview([full_clip(imported)], "sideways")
+    with pytest.raises(ValueError):
+        api.set_preview([full_clip(imported, gainDb=99)], "processed")
+    with pytest.raises(ValueError):
+        api.set_preview([], "processed")
+
+
+def test_origin_survives_a_project_round_trip(api, imported, tmp_path):
+    result = wait(api, api.isolate(imported["id"]))["result"]
+    clips = [full_clip(result["voice"])]
+    path = str(tmp_path / "p.asproj")
+    api._write_project(clips, path)
+    fresh = Api(isolator=FakeIsolator())
+    loaded = fresh._read_project(path)
+    origins = {s["id"]: s["origin"] for s in loaded["sources"]}
+    assert origins[result["voice"]["id"]] == imported["id"]
+    assert origins[imported["id"]] is None
+    # and A/B still works on the reopened project
+    assert len(pcm(fresh.set_preview(loaded["clips"], "original"))) > 0
+
+
+def test_a_dangling_origin_in_a_project_is_dropped(api, imported, tmp_path):
+    path = str(tmp_path / "p.asproj")
+    api._write_project([full_clip(imported)], path)
+    document = json.loads(open(path, encoding="utf-8").read())
+    document["sources"][0]["origin"] = "s999"
+    open(path, "w", encoding="utf-8").write(json.dumps(document))
+    loaded = Api(isolator=FakeIsolator())._read_project(path)
+    assert loaded["sources"][0]["origin"] is None
+
+
+def test_cancelling_a_job(make_source):
+    gate = threading.Event()
+    api = Api(isolator=FakeIsolator(gate))
+    source = make_source(ramp(1.0))
+    info = api._import_paths([source.path])["sources"][0]
+    job = api.isolate(info["id"])
+    time.sleep(0.1)
+    api.cancel_job(job)
+    assert wait(api, job)["status"] == "cancelled"
+
+
+def test_project_round_trip(api, imported, make_source, tmp_path):
+    other = api._import_paths([make_source(ramp(1.0), name="b.wav").path
+                               ])["sources"][0]
+    clips = [full_clip(imported, end=1.0, gainDb=-3.0), full_clip(other)]
+    path = str(tmp_path / "p.asproj")
+    api._write_project(clips, path)
+
+    fresh = Api(isolator=FakeIsolator())
+    loaded = fresh._read_project(path)
+    assert loaded["clips"] == clips
+    assert {s["id"]: s["name"] for s in loaded["sources"]} == {
+        imported["id"]: "talk.wav", other["id"]: "b.wav"}
+    # ids keep counting past the restored ones
+    newer = fresh._import_paths([make_source(ramp(1.0), name="c.wav").path
+                                 ])["sources"][0]
+    assert newer["id"] not in (imported["id"], other["id"])
+
+
+class Dialogs:
+    """Stands in for the native window: answers file dialogs from a queue."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def create_file_dialog(self, *args, **kwargs):
+        return self.answers.pop(0)
+
+
+def missing_project(api, imported, make_source, tmp_path, names):
+    """A saved project whose files named ``names`` were then moved away."""
+    infos = [
+        api._import_paths([make_source(ramp(1.0), name=n).path])["sources"][0]
+        for n in names
+    ]
+    path = str(tmp_path / "p.asproj")
+    api._write_project([full_clip(imported)] + [full_clip(i) for i in infos],
+                       path)
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    for n in names:
+        (tmp_path / n).rename(moved / n)
+    return path, moved
+
+
+def test_project_with_missing_files_loads_nothing_and_lists_them(
+        api, imported, tmp_path, make_source):
+    path, _ = missing_project(api, imported, make_source, tmp_path,
+                              ["victim.wav"])
+    fresh = Api(isolator=FakeIsolator())
+    keep = fresh._import_paths([make_source(ramp(1.0), name="keep.wav").path
+                                ])["sources"][0]
+    result = fresh._read_project(path)
+    assert [m["name"] for m in result["missing"]] == ["victim.wav"]
+    assert "sources" not in result
+    assert fresh.get_peaks(keep["id"])  # registry untouched
+
+
+def test_relink_finds_the_file_and_its_neighbours(api, imported, tmp_path,
+                                                  make_source):
+    path, moved = missing_project(api, imported, make_source, tmp_path,
+                                  ["a.wav", "b.wav"])
+    fresh = Api(isolator=FakeIsolator())
+    fresh._attach(Dialogs(str(moved / "a.wav")))
+    first = fresh._read_project(path)
+    assert [m["name"] for m in first["missing"]] == ["a.wav", "b.wav"]
+    result = fresh.relink(first["missing"][0]["id"])
+    # b.wav sat beside a.wav, so one answer resolves both
+    assert "missing" not in result and len(result["sources"]) == 3
+    assert len(result["clips"]) == 3
+    assert fresh.get_peaks(result["sources"][1]["id"])
+    with pytest.raises(ValueError):  # nothing is pending any more
+        fresh.relink(first["missing"][0]["id"])
+
+
+def test_relink_cancelled_or_wrong_keeps_waiting(api, imported, tmp_path,
+                                                 make_source):
+    path, moved = missing_project(api, imported, make_source, tmp_path,
+                                  ["a.wav"])
+    fresh = Api(isolator=FakeIsolator())
+    missing = fresh._read_project(path)["missing"]
+    fresh._attach(
+        Dialogs(None, str(tmp_path / "nope.wav"), str(moved / "a.wav")))
+    assert fresh.relink(missing[0]["id"])["missing"] == missing  # cancelled
+    assert fresh.relink(missing[0]["id"])["missing"] == missing  # not a file
+    with pytest.raises(ValueError):
+        fresh.relink("s999")
+    assert "sources" in fresh.relink(missing[0]["id"])  # the right one
+
+
+def test_relink_without_a_pending_project_is_refused(api):
+    api._attach(Dialogs(None))
+    with pytest.raises(ValueError):
+        api.relink("s1")
+
+
+@pytest.mark.parametrize("document", [
+    {"version": 2, "sources": [], "clips": []},
+    {"version": 1, "sources": "x", "clips": []},
+    {"version": 1, "sources": [{"id": "../evil", "path": "x"}], "clips": []},
+    {"version": 1, "sources": [], "clips": []},
+    ["not", "a", "dict"],
+])
+def test_malformed_projects_are_refused(api, tmp_path, document):
+    path = tmp_path / "p.asproj"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError):
+        api._read_project(str(path))
+
+
+def test_unreadable_project_file_is_refused(api, tmp_path):
+    path = tmp_path / "p.asproj"
+    path.write_text("{not json")
+    with pytest.raises(ValueError):
+        api._read_project(str(path))
+
+
+class DropWindow:
+    """Captures what the engine pushes to the page."""
+
+    def __init__(self):
+        self.scripts = []
+
+    def evaluate_js(self, script):
+        self.scripts.append(script)
+
+    def detail(self):
+        prefix = "{detail: "
+        script = self.scripts[-1]
+        return json.loads(script[script.index(prefix) + len(prefix):-3])
+
+
+def drop(*paths):
+    return {"dataTransfer": {"files": [{"name": p, "pywebviewFullPath": p} for p in paths]}}
+
+
+def test_dropped_audio_is_imported_and_reported_to_the_page(api, make_source, tmp_path):
+    window = DropWindow()
+    api._attach(window)
+    good = make_source(ramp(1.0), name="drop.wav").path
+    junk = tmp_path / "notes.txt"
+    junk.write_text("not audio")
+    api._on_drop(drop(good, str(junk)))
+    detail = window.detail()["imported"]
+    assert [s["name"] for s in detail["sources"]] == ["drop.wav"]
+    assert len(detail["errors"]) == 1 and "notes.txt" in detail["errors"][0]
+    assert "audiosphere:drop" in window.scripts[-1]
+
+
+def test_dropped_project_opens_unless_a_job_is_running(api, imported, tmp_path):
+    path = str(tmp_path / "p.asproj")
+    api._write_project([full_clip(imported)], path)
+    window = DropWindow()
+    fresh = Api(isolator=FakeIsolator(threading.Event()))  # its jobs wait on the gate
+    fresh._attach(window)
+    fresh._on_drop(drop(path))
+    assert "sources" in window.detail()["opened"]
+
+    job = fresh.isolate(window.detail()["opened"]["sources"][0]["id"])
+    fresh._on_drop(drop(path))
+    assert "Wait for the current task" in window.detail()["error"]
+    fresh._isolator.gate.set()
+    wait(fresh, job)
+
+
+def test_drops_without_files_do_nothing(api):
+    window = DropWindow()
+    api._attach(window)
+    for event in ({}, {"dataTransfer": {}}, {"dataTransfer": {"files": [{"name": "x"}]}}):
+        api._on_drop(event)
+    assert window.scripts == []
+
+
+def test_generated_files_are_flagged_and_exportable_without_the_timeline(
+        api, imported, tmp_path):
+    assert imported["generated"] is False  # imports are not "generated"
+    result = wait(api, api.isolate(imported["id"]))["result"]
+    assert result["voice"]["generated"] and result["background"]["generated"]
+
+    out = tmp_path / "voice-out.wav"
+    asked = {}
+
+    class Save:
+        def create_file_dialog(self, kind, **kwargs):
+            asked.update(kwargs)
+            return str(out)
+
+    api._attach(Save())
+    job = wait(api, api.export_source(result["voice"]["id"], "wav"))
+    assert job["status"] == "done"
+    # a voice file's name loses the imported file's extension: "x.wav (voice)" -> "x (voice).wav"
+    assert asked["save_filename"].endswith(" (voice).wav") and ".wav (" not in asked["save_filename"]
+    data, _ = soundfile.read(str(out), dtype="float32")
+    assert len(data) > 90000
+    expected, _ = soundfile.read(api._source(result["voice"]["id"]).path, dtype="float32")
+    assert np.abs(data[:len(expected)] - expected[:len(data)]).max() < 1e-3  # whole file, untouched
+
+    with pytest.raises(ValueError):
+        api.export_source("s999", "wav")
+    with pytest.raises(ValueError):
+        api.export_source(result["voice"]["id"], "xyz")
+
+
+def test_a_library_file_can_be_auditioned_without_the_timeline(api, imported):
+    samples = pcm(api.preview_source(imported["id"]))
+    original, _ = soundfile.read(api._source(imported["id"]).path, dtype="float32")
+    assert abs(len(samples) - len(original)) <= 2
+    assert np.abs(samples[:1000] / 32768 - original[:1000]).max() < 1e-3
+    # it does not disturb the timeline's own preview stream
+    timeline = api.set_preview([full_clip(imported)], "processed")
+    for _ in range(6):
+        api.preview_source(imported["id"])
+    assert len(pcm(timeline)) == len(samples)
+    with pytest.raises(ValueError):
+        api.preview_source("s999")
+
+
+def test_isolating_a_part_keeps_ab_and_the_mix_aligned(api, imported):
+    start, end = 0.5, 1.5
+    job = wait(api, api.isolate_parts([{"source": imported["id"], "start": start, "end": end}]))
+    assert job["status"] == "done"
+    voice = job["result"]["parts"][0]["voice"]
+    assert voice["duration"] == pytest.approx(end - start, abs=0.01)
+    assert voice["origin"] == imported["id"] and "0:00.5" in voice["name"]
+
+    original, rate = soundfile.read(api._source(imported["id"]).path, dtype="float32")
+    piece = original[round(start * rate):round(end * rate)]
+    clip = [full_clip(voice)]
+
+    def stream(wet, mode="processed"):
+        got = pcm(api.set_preview([{**clip[0], "wet": wet}], mode)) / 32768
+        n = min(len(got), len(piece))
+        return got[100:n - 100], piece[100:n - 100]  # skip the edges
+
+    for wet, mode, factor in ((1.0, "processed", 0.5), (1.0, "original", 1.0),
+                              (0.5, "processed", 0.75), (0.0, "processed", 1.0)):
+        got, expected = stream(wet, mode)
+        assert np.abs(got - expected * factor).max() < 2e-4, (wet, mode)
+
+
+def test_part_origin_offsets_survive_a_project_round_trip(api, imported, tmp_path):
+    job = wait(api, api.isolate_parts([{"source": imported["id"], "start": 0.25, "end": 0.75}]))
+    voice = job["result"]["parts"][0]["voice"]
+    path = str(tmp_path / "p.asproj")
+    api._write_project([full_clip(voice, wet=0.5)], path)
+    fresh = Api(isolator=FakeIsolator())
+    loaded = fresh._read_project(path)
+    original, rate = soundfile.read(fresh._source(imported["id"]).path, dtype="float32")
+    got = pcm(fresh.set_preview(loaded["clips"], "original")) / 32768
+    want = original[round(0.25 * rate):round(0.75 * rate)]
+    n = min(len(got), len(want))
+    assert np.abs(got[100:n - 100] - want[100:n - 100]).max() < 2e-4
+
+
+def test_isolate_parts_validates_and_reports_progress_per_part(api, imported):
+    with pytest.raises(ValueError):
+        api.isolate_parts([{"source": "s999", "start": 0, "end": 1}])
+    with pytest.raises(ValueError):
+        api.isolate_parts([])
+    two = [{"source": imported["id"], "start": 0, "end": 0.5},
+           {"source": imported["id"], "start": 1, "end": 1.5}]
+    job = wait(api, api.isolate_parts(two))
+    assert job["status"] == "done" and len(job["result"]["parts"]) == 2
+
+
+def test_combining_clips_renders_one_new_library_file(api, make_source, tmp_path):
+    a = api._import_paths([make_source(ramp(1.0), name="a.wav").path])["sources"][0]
+    b = api._import_paths([make_source(ramp(0.5) * -1, name="b.wav").path])["sources"][0]
+    clips = [full_clip(a, gainDb=-6.0), {**full_clip(b), "start": 0.1, "end": 0.4}]
+    job = wait(api, api.combine_clips(clips))
+    assert job["status"] == "done"
+    made = job["result"]["source"]
+    assert made["name"] == "Combined 1" and made["generated"] is True
+    assert made["duration"] == pytest.approx(1.0 + 0.3, abs=0.01)
+    data, rate = soundfile.read(api._source(made["id"]).path, dtype="float32")
+    first, _ = soundfile.read(api._source(a["id"]).path, dtype="float32")
+    assert np.abs(data[300:rate - 400] - first[300:rate - 400] * 10 ** (-6 / 20)).max() < 1e-5
+    other, _ = soundfile.read(api._source(b["id"]).path, dtype="float32")
+    assert np.abs(data[rate + 400:rate + 1000] - other[round(0.1 * rate) + 400:round(0.1 * rate) + 1000]).max() < 1e-5
+    with pytest.raises(ValueError):
+        api.combine_clips([full_clip(a)])  # one clip is nothing to combine
+
+
+def test_isolation_methods_describe_themselves(api):
+    methods = {m["id"]: m for m in api.isolation_methods()}
+    assert set(methods) == {"clean-voice", "separate-best", "separate-fast"}
+    for method in methods.values():
+        assert method["name"] and method["summary"] and method["does"]
+        assert method["pros"] and method["cons"]
+        assert method["cpuSecondsPerSecond"] > 0
+        assert "model_file" not in method and "modelFile" not in method
+    # best quality is the slower of the two stem separators
+    assert (methods["separate-best"]["cpuSecondsPerSecond"] >
+            methods["separate-fast"]["cpuSecondsPerSecond"])
+
+
+def test_isolate_with_a_stem_model_names_and_routes_the_outputs(imported, make_source):
+    separator = FakeSeparator()
+    api = Api(isolator=FakeIsolator(), separator=separator)
+    info = api._import_paths([make_source(ramp(2.0), name="song.wav").path])["sources"][0]
+    job = wait(api, api.isolate(info["id"], "separate-best"))
+    assert job["status"] == "done"
+    assert separator.calls == [("vocals_mel_band_roformer.ckpt", 0.0, None)]
+    assert job["result"]["voice"]["name"] == "song.wav (vocals)"
+    assert job["result"]["background"]["name"] == "song.wav (music)"
+    assert api._origin[job["result"]["voice"]["id"]] == info["id"]
+
+
+def test_isolate_parts_with_a_stem_model_processes_only_that_range(make_source):
+    separator = FakeSeparator()
+    api = Api(isolator=FakeIsolator(), separator=separator)
+    info = api._import_paths([make_source(ramp(2.0), name="song.wav").path])["sources"][0]
+    job = wait(api, api.isolate_parts(
+        [{"source": info["id"], "start": 0.5, "end": 1.25}], "separate-fast"))
+    assert separator.calls == [("Kim_Vocal_2.onnx", 0.5, 1.25)]
+    part = job["result"]["parts"][0]
+    assert part["voice"]["name"].endswith("(vocals)")
+    assert part["background"]["name"].endswith("(music)")
+    assert part["voice"]["duration"] == pytest.approx(0.75, abs=0.01)
+    assert part["voice"]["originOffset"] == pytest.approx(0.5)  # where it sits in the original
+    assert info["originOffset"] == 0.0
+
+
+def test_unknown_isolation_method_is_rejected(api, imported):
+    with pytest.raises(ValueError, match="Unknown isolation method"):
+        api.isolate(imported["id"], "magic")
+    with pytest.raises(ValueError, match="Unknown isolation method"):
+        api.isolate_parts([{"source": imported["id"], "start": 0, "end": 1}], "magic")
+
+
+@pytest.fixture
+def custom_api(tmp_path, make_source):
+    """An Api with two added models, and a song 8 s long imported."""
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "mine.onnx").write_bytes(b"x")
+    (models / "lonely.ckpt").write_bytes(b"x")
+    separator = FakeSeparator()
+    api = Api(isolator=FakeIsolator(), separator=separator, models_dir=models)
+    t = np.arange(8 * 44100) / 44100  # the rate the models work at
+    tone = 0.4 * np.sin(2 * np.pi * 220 * t)
+    song = make_source(np.stack([tone, tone], axis=1), rate=44100, name="song.wav")
+    info = api._import_paths([song.path])["sources"][0]
+    return api, separator, info, models
+
+
+def test_added_models_are_listed_and_can_isolate(custom_api):
+    api, separator, info, _ = custom_api
+    listed = {m["id"]: m for m in api.isolation_methods()}
+    assert listed["custom:mine.onnx"]["custom"]
+    assert listed["custom:mine.onnx"]["cpuSecondsPerSecond"] is None
+    assert listed["custom:lonely.ckpt"]["problem"]
+    job = wait(api, api.isolate(info["id"], "custom:mine.onnx"))
+    assert job["status"] == "done" and separator.calls == [("mine.onnx", 0.0, None)]
+    assert job["result"]["voice"]["name"] == "song.wav (vocals)"
+    with pytest.raises(ValueError, match="settings file"):
+        api.isolate(info["id"], "custom:lonely.ckpt")
+
+
+def test_benchmark_saves_facts_and_a_description(custom_api):
+    api, separator, info, models = custom_api
+    job = wait(api, api.benchmark_model(info["id"], "custom:mine.onnx"))
+    assert job["status"] == "done", job
+    method = {m["id"]: m for m in job["result"]["methods"]}["custom:mine.onnx"]
+    assert method["cpuSecondsPerSecond"] > 0 and method["pros"] and method["cons"]
+    facts = json.loads((models / "mine.onnx.json").read_text("utf-8"))["facts"]
+    assert facts["clipSeconds"] == 8.0 and facts["reconstructionDb"] < -60
+    assert facts["vocalsShare"] == 0.5
+    assert separator.calls == [("mine.onnx", 0.0, 8.0)]
+    assert "song" not in json.dumps(facts)  # nothing about the person's files is kept
+
+
+def test_benchmark_refuses_what_cannot_be_tested(custom_api, make_source):
+    api, _, info, _ = custom_api
+    with pytest.raises(ValueError, match="models you added"):
+        api.benchmark_model(info["id"], "separate-fast")
+    with pytest.raises(ValueError, match="settings file"):
+        api.benchmark_model(info["id"], "custom:lonely.ckpt")
+    short = api._import_paths([make_source(ramp(2.0), name="short.wav").path])["sources"][0]
+    job = wait(api, api.benchmark_model(short["id"], "custom:mine.onnx"))
+    assert job["status"] == "error" and "at least" in job["error"]
+
+
+def test_a_pasted_description_replaces_the_text_but_not_the_measurements(custom_api):
+    api, _, info, _ = custom_api
+    with pytest.raises(ValueError, match="Test the model first"):
+        api.description_prompt("custom:mine.onnx")
+    wait(api, api.benchmark_model(info["id"], "custom:mine.onnx"))
+    assert "mine.onnx" in api.description_prompt("custom:mine.onnx")
+    before = {m["id"]: m for m in api.isolation_methods()}["custom:mine.onnx"]
+    reply = json.dumps({"name": "Mine", "summary": "s", "does": "d",
+                        "pros": ["p"], "cons": ["c"]})
+    after = {m["id"]: m for m in api.apply_description("custom:mine.onnx", reply)}["custom:mine.onnx"]
+    assert after["name"] == "Mine" and after["pros"] == ["p"]
+    assert after["cpuSecondsPerSecond"] == before["cpuSecondsPerSecond"]
+    with pytest.raises(ValueError):
+        api.apply_description("custom:mine.onnx", "nothing useful")
+    assert {m["id"]: m for m in api.isolation_methods()}["custom:mine.onnx"]["name"] == "Mine"
+
+
+def test_export_at_another_speed_is_shorter_and_bad_speeds_fail_early(api, imported, tmp_path):
+    out = str(tmp_path / "fast.wav")
+    state = wait(api, api._start_export([full_clip(imported)], "wav", out, 2.0))
+    assert state["status"] == "done"
+    assert soundfile.info(out).duration == pytest.approx(1.0, abs=0.06)
+    with pytest.raises(ValueError, match="Speed must be"):
+        api._start_export([full_clip(imported)], "wav", out, 5.0)
+
+
+def test_layers_preview_checks_what_it_is_given(api, imported):
+    source = imported["id"]
+    url = api.preview_layers([{"source": source, "offset": 0}, {"source": source, "offset": 0.5}], 3.0)
+    assert url.startswith("http://127.0.0.1:")
+    for layers, duration in [
+        ([], 3.0), ("x", 3.0), ([{"source": source}] * 7, 3.0), ([{"source": "s999"}], 3.0),
+        ([{"source": 5}], 3.0), (["s1"], 3.0), ([{"source": source, "offset": -1}], 3.0),
+        ([{"source": source, "offset": 4}], 3.0), ([{"source": source, "offset": True}], 3.0),
+        ([{"source": source}], 0), ([{"source": source}], "3"), ([{"source": source}], 10 ** 6),
+    ]:
+        with pytest.raises(ValueError):
+            api.preview_layers(layers, duration)
+
+
+def test_a_file_can_be_removed_from_the_library_unless_others_come_from_it(api, imported):
+    result = wait(api, api.isolate(imported["id"]))["result"]
+    voice = result["voice"]["id"]
+    with pytest.raises(ValueError, match="made from this file"):
+        api.remove_source(imported["id"])
+    api.remove_source(voice)
+    with pytest.raises(ValueError):
+        api.get_peaks(voice)
+    api.remove_source(imported["id"])  # nothing depends on it any more
+    assert set(api._sources) == {result["background"]["id"]}
+    with pytest.raises(ValueError, match="Unknown"):
+        api.remove_source(imported["id"])

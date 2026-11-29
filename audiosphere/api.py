@@ -1,0 +1,691 @@
+"""The object the UI calls through the pywebview bridge.
+
+pywebview exposes every public attribute of this object to JavaScript, so
+everything that is not an API method is underscore-prefixed. The UI never
+supplies file paths: paths come from native dialogs and stay on this side,
+and the UI refers to audio files by source id.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import webview
+
+from dataclasses import replace
+
+from audiosphere import gpu
+from audiosphere.engine import benchmark, custom, isolate, media, methods, render, separate
+from audiosphere.engine.jobs import Jobs
+from audiosphere.engine.media import Source
+from audiosphere.engine.preview import PreviewServer
+from audiosphere.engine.project import Clip, parse_clips
+from audiosphere.paths import combined_dir, isolated_dir
+
+PROJECT_VERSION = 1
+_MAX_PARTS = 100
+_MAX_LAYERS = 6
+
+
+def _clock(seconds: float) -> str:
+    """Seconds as m:ss.s, for names."""
+    return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
+
+
+class _Slice:
+    """One part's share of a multi-part job's progress."""
+
+    def __init__(self, job, index: int, count: int):
+        self._job, self._index, self._count = job, index, count
+
+    def report(self, progress: float, stage: str | None = None) -> None:
+        self._job.report((self._index + progress) / self._count, stage)
+_SOURCE_ID = re.compile(r"^s(\d+)\Z")
+_AUDIO_TYPES = (
+    "Audio and video files (*.wav;*.mp3;*.flac;*.m4a;*.aac;*.ogg;*.opus;"
+    "*.wma;*.mp4;*.mov;*.mkv;*.webm)",
+    "All files (*.*)",
+)
+_PROJECT_TYPES = ("AudioSphere project (*.asproj)",)
+
+
+def _first(chosen: Any) -> str | None:
+    """A dialog result as one path (pywebview returns str or a sequence)."""
+    if isinstance(chosen, (list, tuple)):
+        return str(chosen[0]) if chosen else None
+    return str(chosen) if chosen else None
+
+
+class Api:
+
+    def __init__(self, isolator: isolate.Isolator | None = None,
+                 separator: separate.StemSeparator | None = None,
+                 models_dir: Path = separate.MODELS_DIR,
+                 gpu_runtime: gpu.GpuRuntime | None = None):
+        self._window: webview.Window | None = None
+        self._gpu = gpu_runtime or gpu.GpuRuntime()
+        self._isolator = isolator or isolate.Isolator()
+        self._models_dir = models_dir
+        self._separator = separator or separate.StemSeparator(models_dir)
+        self._jobs = Jobs()
+        self._lock = threading.Lock()  # guards the source registry
+        self._sources: dict[str, Source] = {}
+        self._names: dict[str, str] = {}
+        # isolated voice source id -> the source it was made from (for A/B)
+        self._origin: dict[str, str] = {}
+        # seconds into the origin where an isolated *part* starts (else absent)
+        self._offset: dict[str, float] = {}
+        self._preview = PreviewServer()
+        # Library auditioning has its own server, so playing a file there can
+        # never evict the stream the timeline is playing.
+        self._library_preview = PreviewServer()
+        # ... and so does the synced playback of several of them
+        self._layer_preview = PreviewServer()
+        # a project waiting for missing files: (document, relocated paths)
+        self._pending: tuple[dict[str, Any], dict[str, str]] | None = None
+        self._next_id = 1
+        self._combined = 0  # numbers the "Combined n" files
+
+    def _attach(self, window: webview.Window) -> None:
+        self._window = window
+
+    # ----- source registry (internal) ------------------------------------
+
+    def _info(self, source: Source) -> dict[str, Any]:
+        return {
+            "id": source.id,
+            "name": self._names[source.id],
+            "duration": source.info.duration,
+            "sampleRate": source.info.sample_rate,
+            "channels": source.info.channels,
+            "origin": self._origin.get(source.id),
+            # seconds into that original where this file starts (isolated parts)
+            "originOffset": self._offset.get(source.id, 0.0),
+            # made by AudioSphere (isolation output), as opposed to imported
+            "generated": Path(source.path).parent in (isolated_dir(), combined_dir()),
+        }
+
+    def _register(self, path: str, name: str | None = None,
+                  source_id: str | None = None) -> Source:
+        path = os.path.abspath(path)
+        info = media.probe(path)  # outside the lock: it runs a subprocess
+        with self._lock:
+            for existing in self._sources.values():
+                if os.path.normcase(existing.path) == os.path.normcase(path):
+                    return existing
+            if source_id is None:
+                source_id = f"s{self._next_id}"
+            match = _SOURCE_ID.match(source_id)
+            if match is None:
+                raise ValueError(f"Invalid source id {source_id!r}.")
+            self._next_id = max(self._next_id, int(match.group(1)) + 1)
+            source = Source(source_id, path, info)
+            self._sources[source_id] = source
+            self._names[source_id] = name or Path(path).name
+            return source
+
+    def _source(self, source_id: str) -> Source:
+        with self._lock:
+            source = self._sources.get(source_id)
+        if source is None:
+            raise ValueError("Unknown audio file.")
+        return source
+
+    def _import_paths(self, paths: list[str]) -> dict[str, Any]:
+        sources, errors = [], []
+        for path in paths:
+            try:
+                sources.append(self._info(self._register(path)))
+            except (media.MediaError, OSError) as error:
+                errors.append(f"{Path(path).name}: {error}")
+        return {"sources": sources, "errors": errors}
+
+    # ----- files dropped on the window (internal) ------------------------
+
+    def _on_drop(self, event: dict[str, Any]) -> None:
+        """Handles files dropped on the window (called by pywebview on its own
+        thread). Paths are read here and never reach the UI; the outcome is
+        pushed to it as a ``audiosphere:drop`` event."""
+        files = (event.get("dataTransfer") or {}).get("files") or []
+        paths = [f["pywebviewFullPath"] for f in files
+                 if isinstance(f, dict) and
+                 isinstance(f.get("pywebviewFullPath"), str)]
+        if not paths:
+            return
+        try:
+            projects = [p for p in paths if p.lower().endswith(".asproj")]
+            if not projects:
+                result: dict[str, Any] = {"imported": self._import_paths(paths)}
+            elif self._jobs.busy():
+                raise ValueError("Wait for the current task to finish before "
+                                 "opening a project.")
+            else:
+                result = {"opened": self._read_project(projects[0])}
+        except ValueError as error:
+            result = {"error": str(error)}
+        if self._window is not None:
+            self._window.evaluate_js(
+                "window.dispatchEvent(new CustomEvent('audiosphere:drop', "
+                f"{{detail: {json.dumps(result)}}}))")
+
+    # ----- API: environment and files ------------------------------------
+
+    def hardware(self) -> dict[str, str]:
+        return isolate.hardware()
+
+    def import_audio(self) -> dict[str, Any]:
+        """Asks for audio files and registers them. Cancelling imports none."""
+        assert self._window is not None
+        chosen = self._window.create_file_dialog(webview.FileDialog.OPEN,
+                                                 allow_multiple=True,
+                                                 file_types=_AUDIO_TYPES)
+        return self._import_paths([str(p) for p in chosen or []])
+
+    def get_peaks(self, source_id: str) -> list[float]:
+        source = self._source(source_id)
+        return media.peaks(source.path, source.info.channels)
+
+    # ----- API: preview --------------------------------------------------
+
+    def set_preview(self, clips: Any, mode: str) -> str:
+        """Publishes the timeline for playback and returns the URL that plays
+        it. ``mode`` is "processed" (as exported) or "original" (each isolated
+        voice swapped back for the file it was made from, for A/B)."""
+        if mode not in ("processed", "original"):
+            raise ValueError(f"Unknown preview mode {mode!r}.")
+        sources = self._sources_snapshot()
+        parsed = parse_clips(clips, sources)
+        origin = self._origins()
+        if mode == "original":
+            parsed = [self._to_original(c, origin) for c in parsed]
+        else:
+            parsed = self._with_dry(parsed, origin)
+        return self._preview.publish(parsed, sources)
+
+    def _origins(self) -> dict[str, tuple[str, float]]:
+        """isolated source id -> (the source it came from, offset in seconds)."""
+        with self._lock:
+            return {
+                v: (o, self._offset.get(v, 0.0)) for v, o in self._origin.items()
+            }
+
+    @staticmethod
+    def _to_original(clip: Clip, origin: dict[str, tuple[str, float]]) -> Clip:
+        """The same moment of the file an isolated voice was made from."""
+        found = origin.get(clip.source)
+        if found is None:
+            return clip
+        source, offset = found
+        return replace(clip, source=source, start=clip.start + offset,
+                       end=clip.end + offset)
+
+    @staticmethod
+    def _with_dry(clips: list[Clip],
+                  origin: dict[str, tuple[str, float]]) -> list[Clip]:
+        """Points voice clips at the file they were isolated from, for the
+        dry/wet mix."""
+        return [
+            replace(c, dry=origin[c.source][0], dry_offset=origin[c.source][1])
+            if c.wet < 1.0 and c.source in origin else c for c in clips
+        ]
+
+    def remove_source(self, source_id: str) -> None:
+        """Takes a file out of the library. The file on disk is left alone. The
+        UI only asks when no clip uses it; a file other files were made from
+        stays, because their A/B and dry/wet mix need it."""
+        with self._lock:
+            if source_id not in self._sources:
+                raise ValueError("Unknown audio file.")
+            derived = [self._names[v] for v, o in self._origin.items() if o == source_id]
+            if derived:
+                raise ValueError(f"\"{derived[0]}\" was made from this file. Remove that file first.")
+            del self._sources[source_id]
+            del self._names[source_id]
+            self._origin.pop(source_id, None)
+            self._offset.pop(source_id, None)
+
+    def preview_source(self, source_id: str) -> str:
+        """URL that plays one whole audio file, so it can be auditioned from
+        the library without putting it on the timeline."""
+        source = self._source(source_id)
+        clip = Clip(source_id, 0.0, source.info.duration)
+        return self._library_preview.publish([clip], {source_id: source})
+
+    def preview_layers(self, layers: Any, duration: float) -> str:
+        """URL that plays several whole files together, added up, each starting
+        ``offset`` seconds late (``[{"source": id, "offset": seconds}, ...]``) and
+        the stream ``duration`` seconds long."""
+        if not isinstance(layers, list) or not 1 <= len(layers) <= _MAX_LAYERS:
+            raise ValueError(f"Play between 1 and {_MAX_LAYERS} files together.")
+        if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+                or not 0 < duration <= 24 * 3600):
+            raise ValueError("The length to play must be a positive number of seconds.")
+        built = []
+        sources: dict[str, Source] = {}
+        for item in layers:
+            if not isinstance(item, dict):
+                raise ValueError("Each file to play needs a source and an offset.")
+            if not isinstance(item.get("source"), str):
+                raise ValueError("Each file to play needs a source and an offset.")
+            source = self._source(item["source"])
+            offset = item.get("offset", 0.0)
+            if (isinstance(offset, bool) or not isinstance(offset, (int, float))
+                    or not 0 <= offset <= duration):
+                raise ValueError("A file's offset must be between 0 and the length.")
+            sources[source.id] = source
+            built.append(render.Layer(Clip(source.id, 0.0, source.info.duration), float(offset)))
+        return self._layer_preview.publish_layers(built, sources, float(duration))
+
+    # ----- API: jobs -----------------------------------------------------
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        return self._jobs.get(job_id)
+
+    def cancel_job(self, job_id: str) -> None:
+        self._jobs.cancel(job_id)
+
+    def export_audio(self, clips: Any, fmt: str, speed: float = 1.0) -> str | None:
+        """Asks where to save, then renders (``speed`` times faster, same pitch).
+        Returns a job id, or None if the user cancelled the dialog."""
+        return self._export(clips, fmt, "AudioSphere export", speed)
+
+    def export_source(self, source_id: str, fmt: str, speed: float = 1.0) -> str | None:
+        """Exports one whole audio file (for example an isolated voice) without
+        putting it on the timeline. Returns like ``export_audio``."""
+        source = self._source(source_id)
+        clips = [{"source": source_id, "start": 0.0, "end": source.info.duration}]
+        # "clip.wav (voice)" -> "clip (voice)"; keep the name valid for Windows
+        name = re.sub(r"\.[A-Za-z0-9]+(?= \()", "", self._names[source_id])
+        return self._export(clips, fmt, re.sub(r'[<>:"/\\|?*]', "_", name), speed)
+
+    def _export(self, clips: Any, fmt: str, filename: str, speed: float) -> str | None:
+        assert self._window is not None
+        if fmt not in render.FORMATS:
+            raise ValueError(f"Unsupported format {fmt!r}.")
+        render.check_speed(speed)
+        parse_clips(clips, self._sources_snapshot())  # fail before the dialog
+        path = _first(
+            self._window.create_file_dialog(
+                webview.FileDialog.SAVE,
+                save_filename=f"{filename}.{fmt}",
+                file_types=(f"{fmt.upper()} audio (*.{fmt})",)))
+        if path is None:
+            return None
+        if not path.lower().endswith(f".{fmt}"):
+            path += f".{fmt}"
+        return self._start_export(clips, fmt, path, speed)
+
+    def _sources_snapshot(self) -> dict[str, Source]:
+        with self._lock:
+            return dict(self._sources)
+
+    def _start_export(self, clips: Any, fmt: str, path: str, speed: float = 1.0) -> str:
+        speed = render.check_speed(speed)
+        sources = self._sources_snapshot()
+        parsed = self._with_dry(parse_clips(clips, sources), self._origins())
+
+        def work(job):
+            render.render(parsed, sources, path, fmt, job, speed)
+            return {"path": path}
+
+        return self._jobs.start("export", work)
+
+    def isolation_methods(self) -> list[dict[str, Any]]:
+        """The ways to isolate audio, with what each does, its pros and cons and
+        its measured CPU speed, for the UI to show before a person chooses."""
+        found = [*methods.METHODS.values(), *custom.scan(self._models_dir)]
+        return [method.describe() for method in found]
+
+    def _method(self, method_id: str) -> methods.Method:
+        if not method_id.startswith(custom.PREFIX):
+            return methods.get(method_id)
+        chosen = custom.get(self._models_dir, method_id)
+        if chosen.problem:
+            raise ValueError(chosen.problem)
+        return chosen
+
+    def models_folder(self) -> str:
+        """The folder to copy extra isolation models into."""
+        return str(self._models_dir)
+
+    def open_models_folder(self) -> None:
+        os.startfile(self._models_dir)  # type: ignore[attr-defined]  # Windows only
+
+    def benchmark_model(self, source_id: str, method: str) -> str:
+        """Tests a custom model on a stretch of one library file and saves what
+        was measured, with a description written from it. Returns the job id;
+        the result is ``{"methods": [...]}`` (the list ``isolation_methods``
+        gives)."""
+        chosen = self._method(method)
+        if not chosen.custom or chosen.model_file is None:
+            raise ValueError("Only models you added can be tested.")
+        source = self._source(source_id)
+        device = self.hardware()["device"]
+        model_file = chosen.model_file
+
+        def work(job):
+            facts = benchmark.measure(self._separator, self._models_dir, model_file,
+                                      source, job, device)
+            custom.write(self._models_dir, model_file,
+                         benchmark.describe(model_file, facts), facts)
+            return {"methods": self.isolation_methods()}
+
+        return self._jobs.start("benchmark", work)
+
+    def description_prompt(self, method: str) -> str:
+        """Text to paste into an AI chat so it writes the description of a
+        tested custom model (see ``apply_description``)."""
+        chosen = self._method(method)
+        facts = custom.read_facts(self._models_dir, chosen.model_file or "")
+        if not chosen.custom or "secondsPerSecond" not in facts:
+            raise ValueError("Test the model first: the prompt carries what the test measured.")
+        return benchmark.ai_prompt(chosen.model_file or "", facts)
+
+    def apply_description(self, method: str, reply: str) -> list[dict[str, Any]]:
+        """Uses an AI chat's reply as a custom model's description. The
+        measured speed stays as measured. Returns the methods list."""
+        chosen = self._method(method)
+        facts = custom.read_facts(self._models_dir, chosen.model_file or "")
+        if not chosen.custom or "secondsPerSecond" not in facts:
+            raise ValueError("Test the model first, then paste the description.")
+        custom.write(self._models_dir, chosen.model_file or "",
+                     benchmark.parse_ai_reply(reply), facts)
+        return self.isolation_methods()
+
+    # ----- API: GPU components -------------------------------------------
+
+    def gpu_status(self) -> dict[str, Any]:
+        """The graphics card, whether the GPU files are installed and in use, the
+        sizes involved and where the downloaded files are."""
+        return self._gpu.status()
+
+    def gpu_install(self) -> str:
+        """Downloads what is missing, installs the GPU files and tests them; returns
+        the job id. Files already in the downloads folder are used, not fetched."""
+        if self._jobs.busy():
+            raise ValueError("Wait for the current task to finish.")
+        return self._jobs.start("download", lambda job: {"found": self._gpu.install(job)})
+
+    def gpu_set_enabled(self, enabled: bool) -> None:
+        """Use the GPU files (or not) from the next start."""
+        gpu.save_settings(useGpu=bool(enabled))
+
+    def gpu_remove(self) -> None:
+        """Deletes the installed GPU files (the downloaded wheels stay)."""
+        self._gpu.remove()
+
+    def gpu_delete_downloads(self) -> None:
+        self._gpu.delete_downloads()
+
+    def restart_app(self) -> None:
+        """Starts AudioSphere again and closes this window (GPU changes apply at
+        start-up). Unsaved edits are lost, so the UI asks first."""
+        if self._jobs.busy():
+            raise ValueError("Wait for the current task to finish.")
+        command = ([sys.executable] if getattr(sys, "frozen", False)
+                   else [sys.executable, "-m", "audiosphere"])
+        # the packaged program must not inherit this copy's start-up state
+        subprocess.Popen(command, close_fds=True, creationflags=media.NO_WINDOW,
+                         env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+        if self._window is not None:
+            self._window.destroy()
+
+    def open_gpu_downloads(self) -> None:
+        self._gpu.downloads.mkdir(parents=True, exist_ok=True)
+        os.startfile(self._gpu.downloads)  # type: ignore[attr-defined]  # Windows only
+
+    def _run_method(self, method: methods.Method, source: Source, voice_path: str,
+                    background_path: str, job, start: float = 0.0,
+                    end: float | None = None) -> None:
+        if method.model_file is None:
+            self._isolator.run(source, voice_path, background_path, job, start, end)
+        else:
+            self._separator.run(method.model_file, source, voice_path,
+                                background_path, job, start, end)
+
+    def isolate(self, source_id: str, method: str = methods.CLEAN_VOICE) -> str:
+        """Starts isolation of one source with the chosen method; returns the
+        job id. The job's result holds the new ``voice`` (the wanted part) and
+        ``background`` (what was removed) sources."""
+        chosen = self._method(method)
+        source = self._source(source_id)
+        name = self._names[source_id]
+        stem = f"{Path(source.path).stem}-{source.id}-{int(time.time())}"
+        voice_path = str(isolated_dir() / f"{stem}.voice.wav")
+        background_path = str(isolated_dir() / f"{stem}.background.wav")
+
+        def work(job):
+            self._run_method(chosen, source, voice_path, background_path, job)
+            voice = self._register(voice_path, f"{name} ({chosen.outputs[0]})")
+            background = self._register(background_path,
+                                        f"{name} ({chosen.outputs[1]})")
+            with self._lock:
+                self._origin[voice.id] = source_id
+            return {
+                "voice": self._info(voice),
+                "background": self._info(background),
+            }
+
+        return self._jobs.start("isolate", work)
+
+    def combine_clips(self, clips: Any) -> str:
+        """Renders the given clips, in order, into one new audio file (exactly
+        what they sound like on the timeline) and adds it to the library. Returns
+        the job id; the result is ``{"source": ...}``."""
+        sources = self._sources_snapshot()
+        parsed = self._with_dry(parse_clips(clips, sources), self._origins())
+        if len(parsed) < 2:
+            raise ValueError("Select at least two clips to combine.")
+        path = str(combined_dir() / f"combined-{int(time.time())}-{len(parsed)}.wav")
+
+        def work(job):
+            render.render(parsed, sources, path, "wav32f", job)
+            with self._lock:
+                self._combined += 1
+                number = self._combined
+            source = self._register(path, f"Combined {number}")
+            return {"source": self._info(source)}
+
+        return self._jobs.start("combine", work)
+
+    def isolate_parts(self, parts: Any, method: str = methods.CLEAN_VOICE) -> str:
+        """Isolates just the given ranges (``[{source, start, end}, ...]``,
+        seconds) instead of whole files, so a part of a recording can be cleaned
+        without cutting it out and re-importing it. Returns the job id; the
+        result is ``{"parts": [{"voice": ..., "background": ...}, ...]}`` in the
+        same order."""
+        chosen = self._method(method)
+        sources = self._sources_snapshot()
+        wanted = parse_clips(parts, sources)
+        if len(wanted) > _MAX_PARTS:
+            raise ValueError(f"Isolate at most {_MAX_PARTS} parts at a time.")
+        stamp = int(time.time())
+
+        def work(job):
+            made = []
+            for index, part in enumerate(wanted):
+                source = sources[part.source]
+                name = re.sub(r"\.[A-Za-z0-9]{1,5}(?= |$)", "",
+                              self._names[part.source], count=1)
+                label = f"{name} [{_clock(part.start)}\u2013{_clock(part.end)}]"
+                stem = f"{Path(source.path).stem}-{source.id}-{stamp}-{index}"
+                voice_path = str(isolated_dir() / f"{stem}.voice.wav")
+                background_path = str(isolated_dir() / f"{stem}.background.wav")
+                self._run_method(chosen, source, voice_path, background_path,
+                                 _Slice(job, index, len(wanted)), part.start,
+                                 part.end)
+                voice = self._register(voice_path, f"{label} ({chosen.outputs[0]})")
+                background = self._register(background_path,
+                                            f"{label} ({chosen.outputs[1]})")
+                with self._lock:
+                    # a part of an isolated voice still compares with the true
+                    # original
+                    base = self._origin.get(part.source)
+                    self._origin[voice.id] = base or part.source
+                    self._offset[voice.id] = (
+                        self._offset.get(part.source, 0.0) +
+                        part.start if base else part.start)
+                made.append({
+                    "voice": self._info(voice),
+                    "background": self._info(background),
+                })
+            return {"parts": made}
+
+        return self._jobs.start("isolate", work)
+
+    # ----- API: projects -------------------------------------------------
+
+    def save_project(self, clips: Any) -> str | None:
+        assert self._window is not None
+        parse_clips(clips, self._sources_snapshot())
+        path = _first(
+            self._window.create_file_dialog(
+                webview.FileDialog.SAVE,
+                save_filename="Untitled.asproj",
+                file_types=_PROJECT_TYPES))
+        if path is None:
+            return None
+        if not path.lower().endswith(".asproj"):
+            path += ".asproj"
+        self._write_project(clips, path)
+        return path
+
+    def _write_project(self, clips: Any, path: str) -> None:
+        sources = self._sources_snapshot()
+        parse_clips(clips, sources)
+        document = {
+            "version": PROJECT_VERSION,
+            "sources": [{
+                "id": s.id,
+                "path": s.path,
+                "name": self._names[s.id],
+                "origin": self._origin.get(s.id),
+                "originOffset": self._offset.get(s.id, 0.0),
+            } for s in sources.values()],
+            "clips": clips,
+        }
+        temporary = path + ".part"
+        try:
+            Path(temporary).write_text(json.dumps(document, indent=1),
+                                       encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def open_project(self) -> dict[str, Any] | None:
+        assert self._window is not None
+        path = _first(
+            self._window.create_file_dialog(webview.FileDialog.OPEN,
+                                            file_types=_PROJECT_TYPES))
+        return None if path is None else self._read_project(path)
+
+    def _read_project(self, path: str) -> dict[str, Any]:
+        try:
+            document = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Could not read the project: {error}") from error
+        if (not isinstance(document, dict) or
+                document.get("version") != PROJECT_VERSION):
+            raise ValueError("This is not a supported AudioSphere project.")
+        entries = document.get("sources")
+        if not isinstance(entries, list) or not all(
+                isinstance(e, dict) and isinstance(e.get("path"), str) and
+                isinstance(e.get("id"), str) for e in entries):
+            raise ValueError("The project's audio file list is malformed.")
+        for entry in entries:
+            if _SOURCE_ID.match(entry["id"]) is None:
+                raise ValueError(f"Invalid source id {entry['id']!r}.")
+        return self._open_document(document, {})
+
+    def relink(self, source_id: str) -> dict[str, Any]:
+        """Asks for the new location of a file the project being opened could
+        not find. Files that sat in the same folder are found beside it. Returns
+        what ``open_project`` returns: the project, or the files still missing."""
+        assert self._window is not None
+        pending = self._pending
+        if pending is None:
+            raise ValueError("No project is waiting for its missing files.")
+        document, moved = pending
+        if not any(e["id"] == source_id for e in document["sources"]):
+            raise ValueError("Unknown audio file.")
+        chosen = _first(
+            self._window.create_file_dialog(webview.FileDialog.OPEN,
+                                            file_types=_AUDIO_TYPES))
+        if chosen is not None:
+            moved = {**moved, source_id: chosen}
+            beside = Path(chosen).parent
+            for other in document["sources"]:
+                if other["id"] in moved or os.path.exists(other["path"]):
+                    continue
+                candidate = beside / Path(other["path"]).name
+                if candidate.is_file():
+                    moved[other["id"]] = str(candidate)
+        return self._open_document(document, moved)
+
+    def _open_document(self, document: dict[str, Any],
+                       moved: dict[str, str]) -> dict[str, Any]:
+        """Loads a project whose source list is well-formed. ``moved`` maps
+        source ids to paths the user located instead of the saved ones. If
+        files are still missing nothing is loaded: they are returned, and the
+        document waits for ``relink``."""
+        missing, loaded = [], []
+        for entry in document["sources"]:
+            file = moved.get(entry["id"], entry["path"])
+            name, origin = entry.get("name"), entry.get("origin")
+            offset = entry.get("originOffset")
+            offset = float(offset) if isinstance(offset, (int, float)) and \
+                not isinstance(offset, bool) and offset >= 0 and \
+                offset == offset and offset != float("inf") else 0.0
+            name = name if isinstance(name, str) else None
+            try:
+                info = media.probe(file)
+            except (media.MediaError, OSError):
+                missing.append({
+                    "id": entry["id"],
+                    "name": name or Path(entry["path"]).name
+                })
+                continue
+            loaded.append((entry["id"], os.path.abspath(file), info, name,
+                           origin if isinstance(origin, str) else None,
+                           offset))
+        if missing:
+            self._pending = (document, moved)
+            return {"missing": missing}
+        self._pending = None
+
+        # Validate before touching the registry: a bad project changes nothing.
+        staged = {}
+        origins = {}
+        highest = 0
+        offsets = {}
+        for source_id, source_path, info, name, origin, offset in loaded:
+            highest = max(highest, int(source_id[1:]))  # ids are "s<number>"
+            staged[source_id] = (Source(source_id, source_path, info),
+                                 name or Path(source_path).name)
+            if origin is not None:
+                origins[source_id] = origin
+                offsets[source_id] = offset
+        # An origin that points at a source the project no longer has is dropped.
+        origins = {v: o for v, o in origins.items() if o in staged}
+        clips = document.get("clips")
+        parse_clips(clips, {i: s for i, (s, _) in staged.items()})
+
+        with self._lock:
+            self._sources = {i: s for i, (s, _) in staged.items()}
+            self._names = {i: n for i, (_, n) in staged.items()}
+            self._origin = origins
+            self._offset = {v: o for v, o in offsets.items() if v in origins}
+            self._next_id = highest + 1
+        return {
+            "sources": [self._info(s) for s, _ in staged.values()],
+            "clips": clips,
+        }

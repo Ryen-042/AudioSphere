@@ -1,0 +1,376 @@
+import { useEffect, useRef, useState } from "react";
+import { GAIN_MAX_DB, GAIN_MIN_DB } from "./edit.ts";
+import { formatSpeed, formatTime, SPEEDS } from "./format.ts";
+import { Icon } from "./icons.tsx";
+import { FORMATS } from "./types.ts";
+import type { Format, PreviewMode } from "./types.ts";
+
+interface Props {
+  playing: boolean;
+  canPlay: boolean;
+  onPlay(): void;
+  mode: PreviewMode;
+  /** True when the timeline has an isolated voice to compare with its original. */
+  canCompare: boolean;
+  onMode(mode: PreviewMode): void;
+  /** Draw the original recording's waveform behind isolated voices on the timeline. */
+  showOriginal: boolean;
+  onShowOriginal(show: boolean): void;
+  playhead: number;
+  duration: number;
+  canSplit: boolean;
+  /** A range is highlighted or clips are selected: the tools act on that part. */
+  hasSelection: boolean;
+  canIsolate: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  /** Gain shared by every selected clip, or null if they differ / none selected. */
+  gainDb: number | null;
+  /** True when a selected clip is an isolated voice (it can be mixed with its original). */
+  canMix: boolean;
+  /** Voice share shared by the selected voice clips, as a percentage, or null. */
+  mixPercent: number | null;
+  busy: boolean;
+  hasClips: boolean;
+  format: Format;
+  onFormat(format: Format): void;
+  /** Estimated size of the export, e.g. "≈ 7.6 MB". */
+  exportSize: string;
+  /** Playback speed (times normal) and the speed the export is made at. */
+  speed: number;
+  onSpeed(speed: number): void;
+  exportSpeed: number;
+  onExportSpeed(speed: number): void;
+  onSplit(): void;
+  onDelete(): void;
+  onIsolate(): void;
+  onSplitAt(): void;
+  canPaste: boolean;
+  canCombine: boolean;
+  onCopy(): void;
+  onCut(): void;
+  onPaste(): void;
+  onCombine(): void;
+  onUndo(): void;
+  onRedo(): void;
+  onGain(db: number): void;
+  onMix(percent: number): void;
+  onZoom(factor: number): void;
+  onFit(): void;
+  onExport(): void;
+  onSave(): void;
+  onOpen(): void;
+  onOptions(): void;
+  /** The silence trimmer is open (its panel shows above the timeline). */
+  trimming: boolean;
+  canTrim: boolean;
+  onTrim(): void;
+}
+
+function IconButton(props: {
+  icon: Parameters<typeof Icon>[0]["name"];
+  label: string;
+  shortcut?: string;
+  disabled?: boolean;
+  onClick(): void;
+  text?: string;
+}) {
+  const title = props.shortcut ? `${props.label} (${props.shortcut})` : props.label;
+  return (
+    <button
+      type="button"
+      className="btn icon"
+      title={title}
+      aria-label={props.label}
+      disabled={props.disabled}
+      onClick={props.onClick}
+    >
+      <Icon name={props.icon} />
+      {props.text && <span>{props.text}</span>}
+    </button>
+  );
+}
+
+/** Split at the playhead, with a menu for the other ways to split. */
+function SplitButton(p: { disabled: boolean; onSplit(): void; onSplitAt(): void }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const escape = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  return (
+    <div className="split-button" ref={box}>
+      <button
+        type="button"
+        className="btn icon"
+        title="Split at playhead (S)"
+        aria-label="Split at playhead"
+        disabled={p.disabled}
+        onClick={p.onSplit}
+      >
+        <Icon name="split" />
+        <span>Split</span>
+      </button>
+      <button
+        type="button"
+        className="btn icon chevron"
+        title="More ways to split"
+        aria-label="More ways to split"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={p.disabled}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Icon name="chevron" size={14} />
+      </button>
+      {open && (
+        <div className="menu" role="menu">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              p.onSplit();
+            }}
+          >
+            Split at playhead <kbd>S</kbd>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              p.onSplitAt();
+            }}
+          >
+            Split at timestamps…
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Toolbar(p: Props) {
+  const [draft, setDraft] = useState("");
+  useEffect(() => setDraft(p.gainDb === null ? "" : String(p.gainDb)), [p.gainDb]);
+
+  const commitGain = () => {
+    const value = Number.parseFloat(draft);
+    if (Number.isFinite(value) && value !== p.gainDb) p.onGain(value);
+    else setDraft(p.gainDb === null ? "" : String(p.gainDb));
+  };
+
+  const [mixDraft, setMixDraft] = useState("");
+  useEffect(() => setMixDraft(p.mixPercent === null ? "" : String(p.mixPercent)), [p.mixPercent]);
+
+  const commitMix = () => {
+    const value = Number.parseFloat(mixDraft);
+    if (Number.isFinite(value) && value !== p.mixPercent) p.onMix(Math.min(Math.max(value, 0), 100));
+    else setMixDraft(p.mixPercent === null ? "" : String(p.mixPercent));
+  };
+
+  return (
+    <header className="toolbar" role="toolbar" aria-label="Editing tools">
+      <div className="group">
+        <IconButton icon="open" label="Open project" shortcut="Ctrl+O" disabled={p.busy} onClick={p.onOpen} />
+        <IconButton icon="save" label="Save project" shortcut="Ctrl+S" disabled={!p.hasClips} onClick={p.onSave} />
+        <IconButton icon="settings" label="Options (GPU acceleration)" onClick={p.onOptions} />
+      </div>
+      <div className="group">
+        <IconButton icon="undo" label="Undo" shortcut="Ctrl+Z" disabled={!p.canUndo} onClick={p.onUndo} />
+        <IconButton icon="redo" label="Redo" shortcut="Ctrl+Y" disabled={!p.canRedo} onClick={p.onRedo} />
+      </div>
+      <div className="group">
+        <SplitButton disabled={!p.canSplit} onSplit={p.onSplit} onSplitAt={p.onSplitAt} />
+        <IconButton icon="trash" label="Delete the selected part" shortcut="Del" disabled={!p.hasSelection} onClick={p.onDelete} text="Delete" />
+        <IconButton
+          icon="wave"
+          label="Isolate the selected part: clean a voice, or split vocals from music"
+          disabled={!p.canIsolate}
+          onClick={p.onIsolate}
+          text="Isolate"
+        />
+      </div>
+      <div className="group">
+        <IconButton icon="copy" label="Copy" shortcut="Ctrl+C" disabled={!p.hasSelection} onClick={p.onCopy} />
+        <IconButton icon="cut" label="Cut" shortcut="Ctrl+X" disabled={!p.hasSelection} onClick={p.onCut} />
+        <IconButton icon="paste" label="Paste at the playhead" shortcut="Ctrl+V" disabled={!p.canPaste} onClick={p.onPaste} />
+        <IconButton
+          icon="combine"
+          label="Combine the selected clips into one"
+          disabled={!p.canCombine}
+          onClick={p.onCombine}
+          text="Combine"
+        />
+      </div>
+      <div className="group">
+        <button
+          type="button"
+          className="btn icon"
+          aria-pressed={p.trimming}
+          disabled={!p.canTrim}
+          onClick={p.onTrim}
+          title="Find the silences, show them on the waveform and play the result before cutting them out"
+        >
+          <Icon name="silence" />
+          <span>Trim silence</span>
+        </button>
+      </div>
+      <label className="group gain">
+        <span>Volume</span>
+        <input
+          type="number"
+          step={0.5}
+          min={GAIN_MIN_DB}
+          max={GAIN_MAX_DB}
+          value={draft}
+          placeholder={p.hasSelection ? "mixed" : "–"}
+          disabled={!p.hasSelection}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commitGain}
+          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+          aria-label="Volume of selected clips in decibels"
+        />
+        <span className="muted">dB</span>
+      </label>
+      <label
+        className="group gain"
+        title={p.canMix ? "How much isolated voice versus the original recording" : "Select an isolated voice clip"}
+      >
+        <span>Voice</span>
+        <input
+          type="number"
+          step={5}
+          min={0}
+          max={100}
+          value={mixDraft}
+          placeholder={p.canMix ? "mixed" : "–"}
+          disabled={!p.canMix}
+          onChange={(e) => setMixDraft(e.target.value)}
+          onBlur={commitMix}
+          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+          aria-label="Share of isolated voice in the mix, in percent"
+        />
+        <span className="muted">%</span>
+      </label>
+      <div className="group">
+        <button
+          type="button"
+          className="btn play"
+          disabled={!p.canPlay}
+          onClick={p.onPlay}
+          aria-label={p.playing ? "Pause" : "Play"}
+          title={`${p.playing ? "Pause" : "Play"} (Space)`}
+        >
+          <Icon name={p.playing ? "pause" : "play"} />
+        </button>
+        <div className="segmented" role="group" aria-label="Compare original and processed audio">
+          {(["original", "processed"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              aria-pressed={p.mode === m}
+              disabled={!p.canCompare}
+              title={
+                p.canCompare
+                  ? m === "original"
+                    ? "Hear the files as imported, before voice isolation"
+                    : "Hear the timeline as it will be exported"
+                  : "Isolate a voice and insert it to compare"
+              }
+              onClick={() => p.onMode(m)}
+            >
+              {m === "original" ? "Original" : "Processed"}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="btn"
+          aria-pressed={p.showOriginal}
+          disabled={!p.canCompare}
+          onClick={() => p.onShowOriginal(!p.showOriginal)}
+          title={
+            p.canCompare
+              ? "Draw the original recording's waveform behind the isolated voice (in orange)"
+              : "Isolate a voice and insert it to compare"
+          }
+        >
+          Show original
+        </button>
+      </div>
+      <div className="group">
+        <label className="muted speed">
+          Speed{" "}
+          <select
+            value={p.speed}
+            onChange={(e) => p.onSpeed(Number(e.target.value))}
+            aria-label="Playback speed"
+            title="Playback speed, the pitch stays the same (Q slower, E faster). Above 2x speech gets hard to follow."
+          >
+            {SPEEDS.map((s) => (
+              <option key={s} value={s}>
+                {formatSpeed(s)}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="time" aria-label="Playhead position">
+        {formatTime(p.playhead)}
+        <span className="muted"> / {formatTime(p.duration)}</span>
+      </div>
+      <div className="spacer" />
+      <div className="group">
+        <IconButton icon="zoomOut" label="Zoom out" shortcut="Ctrl+wheel" onClick={() => p.onZoom(0.8)} />
+        <IconButton icon="zoomIn" label="Zoom in" shortcut="Ctrl+wheel" onClick={() => p.onZoom(1.25)} />
+        <IconButton icon="fit" label="Fit timeline to window" disabled={!p.hasClips} onClick={p.onFit} />
+      </div>
+      <div className="group">
+        <select
+          value={p.format}
+          onChange={(e) => p.onFormat(e.target.value as Format)}
+          aria-label="Export format"
+        >
+          {FORMATS.map((f) => (
+            <option key={f} value={f}>
+              {f.toUpperCase()}
+            </option>
+          ))}
+        </select>
+        <select
+          value={p.exportSpeed}
+          onChange={(e) => p.onExportSpeed(Number(e.target.value))}
+          aria-label="Export speed"
+          title="Export at this speed: the file plays this much faster, with the same pitch"
+        >
+          {SPEEDS.map((s) => (
+            <option key={s} value={s}>
+              {`${formatSpeed(s)} speed`}
+            </option>
+          ))}
+        </select>
+        {p.exportSize && (
+          <span className="muted" title="Estimated size of the exported file">
+            {p.exportSize}
+          </span>
+        )}
+        <button type="button" className="btn primary" disabled={!p.hasClips || p.busy} onClick={p.onExport}>
+          <Icon name="export" /> Export
+        </button>
+      </div>
+    </header>
+  );
+}

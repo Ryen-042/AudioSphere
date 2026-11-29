@@ -1,0 +1,328 @@
+import os
+
+import numpy as np
+import pytest
+import soundfile
+
+from audiosphere.engine import media
+from audiosphere.engine.jobs import Job, JobCancelled
+from audiosphere.engine.media import MediaError
+from audiosphere.engine.project import Clip
+from audiosphere.engine.render import (FORMATS, JOIN_FADE_SECONDS, Layer, iter_layers, render,
+                                        soft_limit, tempo_args)
+from conftest import ramp
+
+RATE = 48000
+FADE = int(JOIN_FADE_SECONDS * RATE) + 8  # samples to skip around a join
+TOL = 2.5 / 32768  # 16-bit WAV quantization
+
+
+def read(path):
+    data, rate = soundfile.read(path, dtype="float32")
+    return data, rate
+
+
+def expect(source_data, start, end):
+    return source_data[int(start * RATE):int(end * RATE)]
+
+
+def assert_matches(actual, expected, skip_edges=()):
+    """Equal within quantization, ignoring fade zones at the given indices."""
+    n = min(len(actual), len(expected))
+    assert abs(len(actual) - len(expected)) <= 2
+    mask = np.ones(n, dtype=bool)
+    for edge in skip_edges:
+        mask[max(edge - FADE, 0):edge + FADE] = False
+    assert np.abs(actual[:n][mask] - expected[:n][mask]).max() < TOL
+
+
+def test_single_clip_is_a_sample_exact_cut(make_source, tmp_path):
+    src = make_source(ramp(4.0))
+    out = render([Clip(src.id, 1.0, 3.0)], {src.id: src}, str(tmp_path / "o.wav"),
+                 "wav")
+    data, rate = read(out)
+    assert rate == RATE and data.ndim == 1
+    assert_matches(data, expect(ramp(4.0), 1.0, 3.0))
+
+
+def test_split_delete_reorder_insert(make_source, tmp_path):
+    """The user's whole editing model, checked sample by sample."""
+    a, b = ramp(4.0), ramp(2.0)[::-1].copy()
+    sa, sb = make_source(a), make_source(b)
+    sources = {sa.id: sa, sb.id: sb}
+    # a[0:1] + b[0:2] (insert) + a[2:3] (middle part deleted, 1:2) + a[3:4]
+    # then reorder: last part first
+    clips = [
+        Clip(sa.id, 3.0, 4.0),
+        Clip(sa.id, 0.0, 1.0),
+        Clip(sb.id, 0.0, 2.0),
+        Clip(sa.id, 2.0, 3.0),
+    ]
+    out = render(clips, sources, str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    expected = np.concatenate([
+        expect(a, 3, 4), expect(a, 0, 1), b[:2 * RATE], expect(a, 2, 3)
+    ])
+    joins = [RATE, 2 * RATE, 4 * RATE]
+    assert_matches(data, expected, skip_edges=joins)
+
+
+def test_gain_scales_amplitude(make_source, tmp_path):
+    tone = (0.5 * np.sin(2 * np.pi * 440 * np.arange(RATE) / RATE)).astype("f4")
+    src = make_source(tone)
+    out = render([Clip(src.id, 0.0, 1.0, gain_db=-6.0206)], {src.id: src},
+                 str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    assert np.abs(data).max() == pytest.approx(0.25, abs=0.002)
+
+
+def test_joins_are_faded_but_project_edges_are_not(make_source, tmp_path):
+    src = make_source(np.full(RATE * 2, 0.5, dtype=np.float32))
+    # a real cut (a gap in the source between the pieces) is faded
+    out = render([Clip(src.id, 0.0, 0.8), Clip(src.id, 1.0, 1.2)],
+                 {src.id: src}, str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    join = int(0.8 * RATE)
+    assert data[0] == pytest.approx(0.5, abs=TOL)  # first sample untouched
+    assert data[-1] == pytest.approx(0.5, abs=TOL)  # last sample untouched
+    assert np.abs(data[join - 4:join + 4]).min() < 0.1  # dips at the join
+    assert data[join - FADE * 2] == pytest.approx(0.5, abs=TOL)  # recovered
+
+
+def test_a_plain_split_is_seamless_and_a_change_of_gain_is_not(make_source, tmp_path):
+    src = make_source(np.full(RATE * 2, 0.5, dtype=np.float32))
+    out = render([Clip(src.id, 0.0, 1.0), Clip(src.id, 1.0, 2.0)],
+                 {src.id: src}, str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    assert np.abs(data - 0.5).max() < TOL  # no dip anywhere
+    out = render([Clip(src.id, 0.0, 1.0), Clip(src.id, 1.0, 2.0, gain_db=-6.0)],
+                 {src.id: src}, str(tmp_path / "g.wav"), "wav")
+    data, _ = read(out)
+    assert np.abs(data[RATE - 4:RATE + 4]).min() < 0.1  # different gain: faded
+
+
+def test_mixed_rates_and_channels_become_one_stream(make_source, tmp_path):
+    mono = make_source(np.full(44100, 0.3), rate=44100)  # 1.0 s mono
+    stereo = make_source(np.full((48000 * 2, 2), 0.2), rate=48000)  # 2.0 s
+    out = render([Clip(mono.id, 0, 1.0), Clip(stereo.id, 0, 2.0)],
+                 {mono.id: mono, stereo.id: stereo}, str(tmp_path / "o.wav"),
+                 "wav")
+    data, rate = read(out)
+    assert rate == 48000 and data.shape[1] == 2
+    assert len(data) == pytest.approx(3 * 48000, abs=4)
+    # Levels survive the conversion: ffmpeg's own mono->stereo upmix would
+    # have made the mono part 3 dB quieter (0.3 -> 0.21).
+    mono_part, stereo_part = data[10000:40000], data[60000:140000]
+    assert np.allclose(mono_part, 0.3, atol=0.003)
+    assert np.allclose(stereo_part, 0.2, atol=0.003)
+
+
+@pytest.mark.parametrize("fmt", sorted(FORMATS))
+def test_every_format_renders_and_probes_back(make_source, tmp_path, fmt):
+    src = make_source(ramp(3.0))
+    out = render([Clip(src.id, 0.5, 2.5)], {src.id: src},
+                 str(tmp_path / f"o.{fmt}"), fmt)
+    assert media.probe(out).duration == pytest.approx(2.0, abs=0.15)
+
+
+def test_unknown_format_is_rejected(make_source, tmp_path):
+    src = make_source(ramp(1.0))
+    with pytest.raises(ValueError):
+        render([Clip(src.id, 0, 1)], {src.id: src}, str(tmp_path / "o.xyz"),
+               "xyz")
+
+
+def test_cancelled_export_leaves_no_files(make_source, tmp_path):
+    src = make_source(ramp(5.0))
+    job = Job("j1", "export")
+    job.cancel_event.set()
+    out = tmp_path / "o.wav"
+    with pytest.raises(JobCancelled):
+        render([Clip(src.id, 0, 5.0)], {src.id: src}, str(out), "wav", job)
+    assert os.listdir(tmp_path) == [os.path.basename(src.path)]
+
+
+def test_failed_export_leaves_no_files_and_keeps_existing_output(
+        make_source, tmp_path):
+    src = make_source(ramp(1.0))
+    out = tmp_path / "o.wav"
+    out.write_bytes(b"previous export")
+    broken = media.Source(src.id, str(tmp_path / "gone.wav"), src.info)
+    with pytest.raises(MediaError):
+        render([Clip(src.id, 0, 1.0)], {src.id: broken}, str(out), "wav")
+    assert out.read_bytes() == b"previous export"
+    assert sorted(os.listdir(tmp_path)) == ["o.wav", os.path.basename(src.path)]
+
+
+def test_progress_reaches_the_end(make_source, tmp_path):
+    src = make_source(ramp(5.0))
+    job = Job("j1", "export")
+    render([Clip(src.id, 0, 5.0)], {src.id: src}, str(tmp_path / "o.wav"), "wav",
+           job)
+    assert job.snapshot()["progress"] > 0.9
+
+
+def test_many_clips_use_a_script_not_the_command_line(make_source, tmp_path):
+    src = make_source(ramp(10.0))
+    clips = [Clip(src.id, i * 0.01, i * 0.01 + 0.2) for i in range(300)]
+    out = render(clips, {src.id: src}, str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    assert len(data) == pytest.approx(300 * 0.2 * RATE, abs=300 * 3)
+
+
+def test_voice_mix_blends_voice_and_original(make_source, tmp_path):
+    original = ramp(1.0)
+    voice = original * 0.25  # stands in for an isolated voice
+    o, v = make_source(original), make_source(voice)
+    out = str(tmp_path / "mix.wav")
+    render([Clip(v.id, 0.0, 1.0, wet=0.5, dry=o.id)], {o.id: o, v.id: v}, out, "wav")
+    # 0.5 * 0.25x + 0.5 * 1x = 0.625x
+    assert_matches(read(out)[0], original * 0.625)
+
+
+def test_voice_mix_extremes_and_missing_original(make_source, tmp_path):
+    original = ramp(0.5)
+    o, v = make_source(original), make_source(original * 0.25)
+    sources = {o.id: o, v.id: v}
+    for clip, factor in ((Clip(v.id, 0, 0.5, wet=1.0, dry=o.id), 0.25),
+                         (Clip(v.id, 0, 0.5, wet=0.0, dry=o.id), 1.0),
+                         (Clip(v.id, 0, 0.5, wet=0.0), 0.25)):  # no original: unchanged
+        out = str(tmp_path / f"x{factor}.wav")
+        render([clip], sources, out, "wav")
+        assert_matches(read(out)[0], original * factor)
+
+
+def test_voice_mix_layout_follows_the_original(make_source):
+    from audiosphere.engine.render import stream_layout
+    stereo = make_source(np.zeros((4800, 2)), rate=44100)
+    mono = make_source(np.zeros(4800))
+    assert stream_layout([Clip(mono.id, 0, 0.1)], {mono.id: mono}) == (48000, 1)
+    mixed = Clip(mono.id, 0, 0.1, wet=0.5, dry=stereo.id)
+    assert stream_layout([mixed], {mono.id: mono, stereo.id: stereo}) == (48000, 2)
+
+
+@pytest.fixture
+def mp3(tmp_path):
+    """A 3 s MP3 of a changing tone plus noise (so any misplaced sample shows),
+    and its full decode as the reference."""
+    import subprocess
+    t = np.arange(RATE * 3) / RATE
+    rng = np.random.default_rng(1)
+    wave = (0.4 * np.sin(2 * np.pi * (200 + 120 * t) * t) +
+            0.05 * rng.standard_normal(len(t))).astype(np.float32)
+    wav = str(tmp_path / "t.wav")
+    soundfile.write(wav, wave, RATE, subtype="FLOAT")
+    path = str(tmp_path / "t.mp3")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", wav, "-b:a", "96k", path], check=True)
+    source = media.Source("s1", path, media.probe(path))
+    full = media.decode_mono(path, RATE, 1)
+    return source, full
+
+
+def test_cutting_inside_an_mp3_matches_a_continuous_decode(mp3, tmp_path):
+    # MP3 decoders produce garbage for the first frames after a seek; a cut must
+    # not inherit that.
+    source, full = mp3
+    out = render([Clip("s1", 0.998, 1.996)], {"s1": source}, str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    a, b = round(0.998 * RATE), round(1.996 * RATE)
+    assert len(data) == b - a
+    assert np.abs(data[10:-10] - full[a + 10:b - 10]).max() < 2e-4
+
+
+def test_splitting_an_mp3_is_seamless(mp3, tmp_path):
+    source, full = mp3
+    out = render([Clip("s1", 0.0, 1.234), Clip("s1", 1.234, 2.5), Clip("s1", 2.5, 3.0)],
+                 {"s1": source}, str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    n = min(len(data), len(full))
+    assert abs(len(data) - round(3.0 * RATE)) <= 1
+    assert np.abs(data[:n] - full[:n]).max() < 2e-4  # joins included: no dip, no glitch
+
+
+def test_isolation_input_cut_from_an_mp3_matches_a_continuous_decode(mp3):
+    source, full = mp3
+    part = media.decode_mono(source.path, RATE, 1, 1.3, 2.4)
+    a, b = round(1.3 * RATE), round(2.4 * RATE)
+    assert len(part) == b - a
+    assert np.abs(part[10:-10] - full[a + 10:b - 10]).max() < 2e-4
+
+
+def full(source):
+    return [Clip(source.id, 0.0, source.info.duration)]
+
+
+def dominant_hz(path):
+    data, rate = soundfile.read(path, dtype="float32")
+    data = data[:, 0] if data.ndim > 1 else data
+    spectrum = np.abs(np.fft.rfft(data * np.hanning(len(data))))
+    return np.argmax(spectrum) * rate / len(data)
+
+
+@pytest.mark.parametrize("speed", [0.5, 1.5, 2.0, 3.0])
+def test_export_speed_shortens_the_file_and_keeps_the_pitch(make_source, tmp_path, speed):
+    t = np.arange(4 * RATE) / RATE
+    source = make_source(0.5 * np.sin(2 * np.pi * 440 * t))
+    out = str(tmp_path / "fast.wav")
+    render(full(source), {source.id: source}, out, "wav", speed=speed)
+    assert media.probe(out).duration == pytest.approx(4.0 / speed, abs=0.06)
+    assert dominant_hz(out) == pytest.approx(440, abs=8)
+
+
+def test_normal_speed_adds_no_filter_and_fast_speeds_are_chained():
+    assert tempo_args(1.0) == []
+    assert tempo_args(2.0) == ["-af", "atempo=2.000000"]
+    assert tempo_args(0.5) == ["-af", "atempo=0.500000"]
+    assert tempo_args(3.0) == ["-af", "atempo=2.000000,atempo=1.500000"]
+
+
+@pytest.mark.parametrize("bad", [0.4, 3.1, 0, -1, True, "2", None, float("nan")])
+def test_unusable_export_speeds_are_rejected(make_source, tmp_path, bad):
+    source = make_source(ramp(1.0))
+    with pytest.raises(ValueError, match="Speed must be"):
+        render(full(source), {source.id: source}, str(tmp_path / "x.wav"), "wav", speed=bad)
+    assert not os.path.exists(str(tmp_path / "x.wav"))
+
+
+def stereo(make_source, seconds, hz, level=0.3):
+    t = np.arange(int(seconds * RATE)) / RATE
+    tone = (level * np.sin(2 * np.pi * hz * t)).astype("f4")
+    return make_source(np.stack([tone, tone * 0.5], axis=1), rate=RATE)
+
+
+def mixed(layers, sources, frames, start=0):
+    return np.concatenate(list(iter_layers(layers, sources, RATE, 2, frames, start, 0.7)))
+
+
+def test_layers_are_added_with_their_offsets_and_padded_to_the_length(make_source):
+    a, b = stereo(make_source, 2.0, 220), stereo(make_source, 1.0, 330)
+    sources = {a.id: a, b.id: b}
+    layers = [Layer(Clip(a.id, 0.0, 2.0)), Layer(Clip(b.id, 0.0, 1.0), 0.5)]
+    frames = int(3.0 * RATE)
+    result = mixed(layers, sources, frames)
+    expected = np.zeros((frames, 2), "f4")
+    expected[:2 * RATE] += soundfile.read(a.path, dtype="float32")[0]
+    expected[RATE // 2:RATE // 2 + RATE] += soundfile.read(b.path, dtype="float32")[0]
+    assert result.shape == (frames, 2)
+    assert np.abs(result - expected).max() < 1e-5
+    assert not result[2 * RATE:].any()  # silence after the last layer ends, up to the length
+
+
+def test_starting_in_the_middle_of_a_mix_gives_the_same_samples(make_source):
+    a, b = stereo(make_source, 2.0, 220), stereo(make_source, 1.5, 330)
+    sources = {a.id: a, b.id: b}
+    layers = [Layer(Clip(a.id, 0.0, 2.0)), Layer(Clip(b.id, 0.0, 1.5), 0.4)]
+    frames = int(2.5 * RATE)
+    whole = mixed(layers, sources, frames)
+    for start in (1, 19200, 40000, 100000):  # before, at and inside the offset layer
+        assert np.array_equal(mixed(layers, sources, frames, start), whole[start:]), start
+
+
+def test_a_loud_sum_is_eased_not_clipped():
+    below = np.array([[0.5, -0.89]], "f4")
+    assert np.array_equal(soft_limit(below), below)
+    loud = np.linspace(-3, 3, 601, dtype="f4").reshape(-1, 1)
+    out = soft_limit(loud)
+    assert np.abs(out).max() <= 1.0
+    assert (np.diff(out[:, 0]) >= 0).all()  # still rising: nothing folds back
+    assert out[-1, 0] > 0.99 and out[0, 0] < -0.99

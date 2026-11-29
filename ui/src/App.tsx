@@ -1,0 +1,927 @@
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { errorMessage, getApi } from "./api.ts";
+import type { Api } from "./api.ts";
+import { clipsInRange, mergeRun, runOf, timelineDuration } from "./edit.ts";
+import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } from "./format.ts";
+import { Icon } from "./icons.tsx";
+import { JobBar } from "./JobBar.tsx";
+import { Library } from "./Library.tsx";
+import { useAudition } from "./audition.ts";
+import { usePlayer } from "./player.ts";
+import { Relink } from "./Relink.tsx";
+import { WaveViewer, type Layout, type Transport } from "./WaveViewer.tsx";
+import { useLayerPlayer } from "./layerPlayer.ts";
+import { LAYER_COLORS, defaultOffset, layerAxis, nextLayerColor } from "./waveform.ts";
+import { IsolateDialog } from "./IsolateDialog.tsx";
+import { ModelsDialog } from "./ModelsDialog.tsx";
+import { OptionsDialog } from "./OptionsDialog.tsx";
+import { SilenceBar, DEFAULT_SILENCE, type SilenceSettings } from "./SilenceBar.tsx";
+import { applyPlan, autoThresholdDb, fromResultTime, planTrim, toResultTime } from "./silence.ts";
+import { SplitDialog } from "./SplitDialog.tsx";
+import { canRedoState, canUndoState, clipsOf, initialState, materializeRange, reducer, removeBlocker } from "./state.ts";
+import { MAX_PPS, MIN_PPS, Timeline } from "./Timeline.tsx";
+import { Toolbar } from "./Toolbar.tsx";
+import type {
+  Clip,
+  ClipDto,
+  Format,
+  Hardware,
+  IsolationMethod,
+  CombineResult,
+  BenchmarkResult,
+  IsolatePartsResult,
+  IsolateResult,
+  JobState,
+  DropDetail,
+  MissingFile,
+  OpenResult,
+  PreviewMode,
+  Source,
+} from "./types.ts";
+
+interface Notice {
+  kind: "error" | "info";
+  text: string;
+}
+
+const toDto = (clips: Clip[]): ClipDto[] =>
+  clips.map(({ source, start, end, gainDb, wet }) => ({ source, start, end, gainDb, wet }));
+
+const clampPps = (value: number) => Math.min(MAX_PPS, Math.max(MIN_PPS, value));
+
+export function App() {
+  const [state, dispatch] = useReducer(reducer, initialState);
+  const [api, setApi] = useState<Api | null>(null);
+  const [hardware, setHardware] = useState<Hardware | null>(null);
+  const [methods, setMethods] = useState<IsolationMethod[]>([]);
+  const [modelsOpen, setModelsOpen] = useState(false); // the dialog for the person's own models
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [silence, setSilence] = useState<SilenceSettings | null>(null); // the silence trimmer, when open
+  // The isolation dialog: what is about to be processed, and what to do once a method is chosen.
+  const [choosing, setChoosing] = useState<{ target: string; seconds: number; run(method: string): void } | null>(null);
+  const [peaks, setPeaks] = useState<Record<string, Float32Array>>({});
+  const [job, setJob] = useState<JobState | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  // Files a project being opened could not find (it loads once all are located).
+  const [splitDialog, setSplitDialog] = useState(false);
+  // The library file whose waveform is shown below the timeline.
+  const [views, setViews] = useState<{ id: string; color: number }[]>([]);
+  const [layout, setLayout] = useState<Layout>("overlay");
+  const [sync, setSync] = useState(false); // the waveforms share one playhead
+  const [heardIds, setHeardIds] = useState<string[]>([]); // which of them are heard while synced
+  const [offsets, setOffsets] = useState<Record<string, number>>({}); // start offsets set by hand
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [missing, setMissing] = useState<MissingFile[] | null>(null);
+  const [format, setFormatState] = useState<Format>("wav");
+  const formatChosen = useRef(false); // once the user picks one, imports stop choosing for them
+  const setFormat = (next: Format) => {
+    formatChosen.current = true;
+    setFormatState(next);
+  };
+  const [pxPerSec, setPxPerSec] = useState(40);
+  const [fitToken, setFitToken] = useState(0);
+  const [compareMode, setCompareMode] = useState<PreviewMode>("processed");
+  const [speed, setSpeed] = useState(1); // playback
+  const [exportSpeed, setExportSpeed] = useState(1);
+
+  const clips = clipsOf(state);
+  // The tools act on a highlighted range if there is one, else on the chosen clips.
+  const selectedClips = state.range
+    ? clipsInRange(clips, state.range)
+    : clips.filter((c) => state.selected.includes(c.id));
+  const hasTarget = selectedClips.length > 0;
+  const clipDtos = useMemo(() => toDto(clips), [clips]);
+
+  // The silence trimmer's proposal: worked out from the waveforms, not applied.
+  const trim = useMemo(() => {
+    if (!silence) return null;
+    const target = state.range ? clipsInRange(clips, state.range) : clips.filter((c) => state.selected.includes(c.id));
+    const scopeClips = target.length > 0 ? target : clips;
+    const ready = scopeClips.every((c) => peaks[c.source] !== undefined);
+    const auto = autoThresholdDb(scopeClips, peaks);
+    const thresholdDb = silence.thresholdDb ?? auto;
+    const plan = planTrim(clips, new Set(scopeClips.map((c) => c.id)), peaks, {
+      thresholdDb,
+      minSilence: silence.minSilence,
+      keep: silence.keep,
+    });
+    const scope =
+      target.length > 0 ? `${target.length} selected ${target.length === 1 ? "clip" : "clips"}` : `all ${clips.length} ${clips.length === 1 ? "clip" : "clips"}`;
+    return { ready, thresholdDb, plan, scope };
+  }, [silence, clips, state.range, state.selected, peaks]);
+  // While the trimmer is open, playing plays what trimming would leave.
+  const hearing = trim !== null && silence !== null && silence.hear && trim.ready && trim.plan.cuts.length > 0;
+  const cuts = trim?.plan.cuts ?? [];
+  const previewDtos = useMemo(() => {
+    if (!hearing || !trim) return clipDtos;
+    let n = 0;
+    return toDto(applyPlan(clips, trim.plan.pieces, () => `p${n++}`));
+  }, [hearing, trim, clips, clipDtos]);
+  // A/B only means something when an isolated voice is on the timeline.
+  const canCompare = clips.some((c) => state.sources[c.source]?.origin);
+  const mode: PreviewMode = canCompare ? compareMode : "processed";
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const jobTimer = useRef<number | undefined>(undefined);
+  const peakGeneration = useRef(0);
+  const peakRequested = useRef(new Set<string>());
+
+  const notify = useCallback((kind: Notice["kind"], text: string) => setNotice({ kind, text }), []);
+
+  const player = usePlayer({
+    api,
+    clips: previewDtos,
+    mode,
+    speed,
+    duration: hearing && trim ? trim.plan.total - trim.plan.removed : timelineDuration(clips),
+    onTime: (t) => dispatch({ type: "seek", t: hearing ? fromResultTime(t, cuts) : t }),
+    onError: (message) => notify("error", message),
+  });
+
+  const audition = useAudition(api, (message) => notify("error", message), speed);
+
+  // The waveforms below the timeline, on one shared time axis.
+  const shown = views.flatMap((v) => (state.sources[v.id] ? [{ source: state.sources[v.id]!, color: v.color }] : []));
+  const layerList = shown.map((l) => ({
+    ...l,
+    offset: offsets[l.source.id] ?? defaultOffset(l.source, shown.map((s) => s.source.id)),
+  }));
+  const syncOn = sync && layerList.length >= 2;
+  const heardNow = layerList.filter((l) => heardIds.includes(l.source.id)).map((l) => l.source.id);
+  if (heardNow.length === 0 && layerList.length > 0) heardNow.push(layerList[0]!.source.id);
+  const axis = layerAxis(layerList.map((l) => ({ duration: l.source.duration, offset: l.offset })));
+  const layerPlayer = useLayerPlayer({
+    api,
+    layers: syncOn
+      ? layerList.filter((l) => heardNow.includes(l.source.id)).map((l) => ({ source: l.source.id, offset: l.offset }))
+      : [],
+    duration: axis,
+    speed,
+    onError: (message) => notify("error", message),
+  });
+  const loadedLayer = layerList.find((l) => l.source.id === audition.loadedId);
+  const transport: Transport | null = syncOn
+    ? { playing: layerPlayer.playing, getTime: layerPlayer.getTime, seek: layerPlayer.seek, limit: axis, offset: 0 }
+    : loadedLayer
+      ? {
+          playing: audition.playingId !== null && audition.playingId === audition.loadedId,
+          getTime: audition.getTime,
+          seek: audition.seek,
+          limit: loadedLayer.source.duration,
+          offset: loadedLayer.offset,
+        }
+      : null;
+
+  const auditionSource = (id: string) => {
+    player.pause(); // never two things at once
+    layerPlayer.pause();
+    // playing a file shows its waveform (but leaves alone a comparison of several)
+    if (audition.playingId !== id && views.length <= 1 && !views.some((v) => v.id === id)) {
+      setViews([{ id, color: views[0]?.color ?? 0 }]);
+    }
+    audition.toggle(id);
+  };
+  const toggleSync = () => {
+    if (syncOn) {
+      layerPlayer.pause();
+      return setSync(false);
+    }
+    player.pause();
+    audition.stop();
+    if (!heardNow.length || !layerList.some((l) => heardIds.includes(l.source.id))) {
+      const loaded = layerList.find((l) => l.source.id === audition.loadedId);
+      setHeardIds([(loaded ?? layerList[0]!).source.id]);
+    }
+    setSync(true);
+  };
+  const setHear = (id: string, hear: boolean) => {
+    const next = hear ? [...new Set([...heardNow, id])] : heardNow.filter((x) => x !== id);
+    if (next.length > 0) setHeardIds(next); // at least one is always heard
+  };
+  const playSynced = () => {
+    player.pause();
+    audition.stop();
+    layerPlayer.toggle();
+  };
+  const toggleView = (id: string) => {
+    if (views.some((v) => v.id === id)) {
+      const rest = views.filter((v) => v.id !== id);
+      if (rest.length < 2) setSync(false);
+      return setViews(rest);
+    }
+    if (views.length >= LAYER_COLORS.length) {
+      return notify("info", `At most ${LAYER_COLORS.length} waveforms can be shown at once.`);
+    }
+    setViews([...views, { id, color: nextLayerColor(views.map((v) => v.color)) }]);
+  };
+
+  useEffect(() => {
+    let alive = true;
+    getApi().then((a) => {
+      if (!alive) return;
+      setApi(a);
+      a.hardware().then((h) => alive && setHardware(h)).catch(() => {});
+      a.isolation_methods().then((m) => alive && setMethods(m)).catch(() => {});
+    });
+    return () => {
+      alive = false;
+      window.clearTimeout(jobTimer.current);
+    };
+  }, []);
+
+  // Info notices dismiss themselves; errors stay until dismissed.
+  useEffect(() => {
+    if (notice?.kind !== "info") return;
+    const timer = window.setTimeout(() => setNotice(null), 7000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  // Fetch the waveform overview for every source we do not have one for.
+  useEffect(() => {
+    if (!api) return;
+    const generation = peakGeneration.current;
+    for (const id of state.sourceOrder) {
+      if (peaks[id] || peakRequested.current.has(id)) continue;
+      peakRequested.current.add(id);
+      api
+        .get_peaks(id)
+        .then((data) => {
+          // Ignore answers that belong to a project we have since replaced.
+          if (generation === peakGeneration.current) {
+            setPeaks((p) => ({ ...p, [id]: Float32Array.from(data) }));
+          }
+        })
+        .catch((error) => notify("error", errorMessage(error)));
+    }
+  }, [api, state.sourceOrder, peaks, notify]);
+
+  const attempt = useCallback(
+    async (work: () => Promise<void>) => {
+      try {
+        await work();
+      } catch (error) {
+        notify("error", errorMessage(error));
+      }
+    },
+    [notify],
+  );
+
+  /** Polls a job until it stops running, mirroring it into the job bar. */
+  const trackJob = useCallback(
+    (initial: JobState, onSettled: (job: JobState) => void) => {
+      if (!api) return;
+      window.clearTimeout(jobTimer.current);
+      setJob(initial);
+      const poll = async () => {
+        try {
+          const current = await api.get_job(initial.id);
+          if (current.status === "running") {
+            setJob(current);
+            jobTimer.current = window.setTimeout(poll, 400);
+          } else {
+            setJob(null);
+            onSettled(current);
+          }
+        } catch (error) {
+          setJob(null);
+          notify("error", errorMessage(error));
+        }
+      };
+      void poll();
+    },
+    [api, notify],
+  );
+
+  const startedJob = (id: string, kind: JobState["kind"], stage: string): JobState => ({
+    id,
+    kind,
+    status: "running",
+    stage,
+    progress: 0,
+    etaSeconds: null,
+    error: null,
+    result: null,
+  });
+
+  const addImported = (result: { sources: Source[]; errors: string[] }) => {
+    const wasEmpty = clipsOf(stateRef.current).length === 0;
+    if (result.sources.length > 0) {
+      dispatch({ type: "sourcesAdded", sources: result.sources });
+      // Export in the format the audio came in (a compressed MP3 exported as WAV
+      // is several times bigger), unless the user has picked one.
+      const natural = formatOfName(result.sources[0]!.name);
+      if (wasEmpty && natural && !formatChosen.current) setFormatState(natural as Format);
+      if (wasEmpty) {
+        for (const source of result.sources) dispatch({ type: "insert", sourceId: source.id });
+        setFitToken((t) => t + 1);
+      }
+    }
+    if (result.errors.length > 0) notify("error", result.errors.join("\n"));
+  };
+
+  const importAudio = () =>
+    attempt(async () => {
+      if (api) addImported(await api.import_audio());
+    });
+
+  const removeSource = (id: string) =>
+    attempt(async () => {
+      if (!api || removeBlocker(stateRef.current, id) !== null) return;
+      await api.remove_source(id);
+      if (audition.loadedId === id) audition.stop();
+      const rest = views.filter((v) => v.id !== id);
+      if (rest.length !== views.length) {
+        if (rest.length < 2) setSync(false);
+        setViews(rest);
+      }
+      setHeardIds((ids) => ids.filter((x) => x !== id));
+      dispatch({ type: "removeSource", id });
+    });
+
+  const insertSource = (sourceId: string) => {
+    const wasEmpty = clipsOf(stateRef.current).length === 0;
+    dispatch({ type: "insert", sourceId });
+    if (wasEmpty) setFitToken((t) => t + 1);
+  };
+
+  const exportAudio = () => runExport((api) => api.export_audio(toDto(clips), format, exportSpeed));
+  const exportSource = (sourceId: string) => runExport((api) => api.export_source(sourceId, format, exportSpeed));
+
+  const runExport = (start: (api: Api) => Promise<string | null>) =>
+    attempt(async () => {
+      if (!api) return;
+      const id = await start(api);
+      if (id === null) return; // save dialog dismissed
+      trackJob(startedJob(id, "export", "Exporting"), (done) => {
+        if (done.status === "done") {
+          const path = (done.result as { path: string } | null)?.path ?? "";
+          notify("info", `Exported to ${path}`);
+        } else if (done.status === "error") {
+          notify("error", done.error ?? "Export failed.");
+        } else {
+          notify("info", "Export cancelled.");
+        }
+      });
+    });
+
+  const methodNamed = (methodId: string) => methods.find((m) => m.id === methodId);
+
+  // Remembers the last choice, so the dialog opens on what the person used before.
+  const lastMethod = () => {
+    try {
+      return localStorage.getItem("isolateMethod") ?? "";
+    } catch {
+      return "";
+    }
+  };
+  // Read the list again: a model may have been copied into the models folder.
+  const refreshMethods = () => {
+    api?.isolation_methods().then(setMethods).catch(() => {});
+  };
+
+  const installGpu = () =>
+    attempt(async () => {
+      if (!api) return;
+      const id = await api.gpu_install();
+      trackJob(startedJob(id, "download", "Starting"), (done) => {
+        if (done.status === "done") {
+          const found = (done.result as { found: { cuda?: boolean } }).found;
+          notify(
+            "info",
+            found.cuda
+              ? "GPU components installed. Restart AudioSphere to use the GPU."
+              : "Installed, but PyTorch cannot see a GPU here. Check the NVIDIA driver.",
+          );
+        } else if (done.status === "error") {
+          notify("error", done.error ?? "The GPU install failed.");
+        } else {
+          notify("info", "GPU install cancelled (what was downloaded is kept).");
+        }
+      });
+    });
+
+  const testModel = (sourceId: string, methodId: string) =>
+    attempt(async () => {
+      if (!api) return;
+      const id = await api.benchmark_model(sourceId, methodId);
+      trackJob(startedJob(id, "benchmark", "Starting"), (done) => {
+        if (done.status === "done") {
+          const list = (done.result as BenchmarkResult).methods;
+          setMethods(list);
+          const speed = list.find((m) => m.id === methodId)?.cpuSecondsPerSecond;
+          notify("info", speed ? `Tested: about ${speed} seconds of processing per second of audio.` : "Tested.");
+        } else if (done.status === "error") {
+          notify("error", done.error ?? "The test failed.");
+        } else {
+          notify("info", "Test cancelled.");
+        }
+      });
+    });
+
+  const choose = (target: string, seconds: number, run: (methodId: string) => void) => {
+    refreshMethods();
+    setChoosing({
+      target,
+      seconds,
+      run: (methodId) => {
+        try {
+          localStorage.setItem("isolateMethod", methodId);
+        } catch {
+          /* a preference only */
+        }
+        setChoosing(null);
+        run(methodId);
+      },
+    });
+  };
+
+  const askIsolate = (sourceId: string) => {
+    const source = stateRef.current.sources[sourceId];
+    if (source) choose(`“${source.name}”`, source.duration, (methodId) => isolate(sourceId, methodId));
+  };
+
+  const askIsolateSelection = () => {
+    const seconds = selectedClips.reduce((sum, c) => sum + (c.end - c.start), 0);
+    if (seconds <= 0) {
+      notify("info", "Drag on the waveform to select the part to isolate.");
+      return;
+    }
+    choose("the selected part", seconds, isolateSelection);
+  };
+
+  const isolate = (sourceId: string, methodId: string) =>
+    attempt(async () => {
+      if (!api) return;
+      const method = methodNamed(methodId);
+      const id = await api.isolate(sourceId, methodId);
+      trackJob(startedJob(id, "isolate", "Starting"), (done) => {
+        if (done.status === "done") {
+          const result = done.result as IsolateResult;
+          const used = clipsOf(stateRef.current).some((c) => c.source === sourceId);
+          dispatch({ type: "useIsolated", from: sourceId, voice: result.voice, background: result.background });
+          const [kept, removed] = method?.outputs ?? ["voice", "background"];
+          notify(
+            "info",
+            used
+              ? `Done. The timeline now uses the ${kept} (Ctrl+Z reverts); the ${removed} is in the library.`
+              : `Done. The ${kept} and the ${removed} are in the library.`,
+          );
+        } else if (done.status === "error") {
+          notify("error", done.error ?? "Voice isolation failed.");
+        } else {
+          notify("info", "Voice isolation cancelled.");
+        }
+      });
+    });
+
+  // Isolate whatever part is selected (a highlighted range or chosen clips): the
+  // timeline is cut at its edges, only that part goes through the model, and the
+  // clean voice replaces it in place.
+  const isolateSelection = (methodId: string) =>
+    attempt(async () => {
+      if (!api) return;
+      const method = methodNamed(methodId);
+      const prepared = materializeRange(stateRef.current);
+      const targets = clipsOf(prepared).filter((c) => prepared.selected.includes(c.id));
+      if (targets.length === 0) {
+        notify("info", "Drag on the waveform to select the part to isolate.");
+        return;
+      }
+      dispatch({ type: "materializeRange" });
+      const id = await api.isolate_parts(
+        targets.map(({ source, start, end }) => ({ source, start, end })),
+        methodId,
+      );
+      trackJob(startedJob(id, "isolate", "Starting"), (done) => {
+        if (done.status === "done") {
+          const result = done.result as IsolatePartsResult;
+          dispatch({ type: "useIsolatedParts", ids: targets.map((c) => c.id), parts: result.parts });
+          const [kept, removed] = method?.outputs ?? ["voice", "background"];
+          notify("info", `Done. The selected part now uses the ${kept} (Ctrl+Z reverts); the ${removed} is in the library.`);
+        } else if (done.status === "error") {
+          notify("error", done.error ?? "Voice isolation failed.");
+        } else {
+          notify("info", "Voice isolation cancelled.");
+        }
+      });
+    });
+
+  // Join the selected clips (they must be next to each other). Pieces that were
+  // one stretch of a file simply merge back; anything else is rendered into one
+  // new file, which is exactly what the clips sound like together.
+  const combineSelection = () =>
+    attempt(async () => {
+      if (!api) return;
+      const prepared = materializeRange(stateRef.current);
+      const list = clipsOf(prepared);
+      const run = runOf(list, prepared.selected);
+      if (!run || run.length < 2) {
+        notify("info", "Select two or more clips that are next to each other to combine them.");
+        return;
+      }
+      if (mergeRun(list, run)) {
+        dispatch({ type: "mergePieces" });
+        return;
+      }
+      const picked = run.map((i) => list[i]!);
+      dispatch({ type: "materializeRange" });
+      const id = await api.combine_clips(toDto(picked));
+      trackJob(startedJob(id, "combine", "Combining"), (done) => {
+        if (done.status === "done") {
+          dispatch({ type: "useCombined", ids: picked.map((c) => c.id), source: (done.result as CombineResult).source });
+          notify("info", "Clips combined into one new file (Ctrl+Z reverts); it is also in the library.");
+        } else if (done.status === "error") {
+          notify("error", done.error ?? "Combining failed.");
+        } else {
+          notify("info", "Combine cancelled.");
+        }
+      });
+    });
+
+  const cancelJob = () => {
+    if (api && job) void api.cancel_job(job.id).catch((e) => notify("error", errorMessage(e)));
+  };
+
+  const saveProject = () =>
+    attempt(async () => {
+      if (!api || clips.length === 0) return;
+      const path = await api.save_project(toDto(clips));
+      if (path) notify("info", `Project saved to ${path}`);
+    });
+
+  const openProject = () =>
+    attempt(async () => {
+      if (!api) return;
+      const opened = await api.open_project();
+      if (opened) showOpened(opened);
+    });
+
+  const showOpened = (opened: OpenResult) => {
+    if ("missing" in opened) {
+      setMissing(opened.missing.length > 0 ? opened.missing : null);
+      return;
+    }
+    setMissing(null);
+    setViews([]);
+    peakGeneration.current += 1; // answers for the old project are now stale
+    peakRequested.current.clear();
+    setPeaks({});
+    dispatch({ type: "load", sources: opened.sources, clips: opened.clips });
+    setFitToken((t) => t + 1);
+  };
+
+  const locateMissing = (id: string) =>
+    attempt(async () => {
+      if (api) showOpened(await api.relink(id));
+    });
+
+  // Files dropped on the window are read by the engine, which reports back here.
+  const dropRef = useRef<(detail: DropDetail) => void>(() => undefined);
+  dropRef.current = (detail) => {
+    if (detail.error) notify("error", detail.error);
+    else if (detail.imported) addImported(detail.imported);
+    else if (detail.opened) showOpened(detail.opened);
+  };
+  const [dragging, setDragging] = useState(false);
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) => e.dataTransfer?.types.includes("Files") ?? false;
+    let depth = 0;
+    const enter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth++;
+      setDragging(true);
+    };
+    const over = (e: DragEvent) => {
+      if (hasFiles(e)) e.preventDefault(); // allows the drop
+    };
+    const leave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDragging(false);
+    };
+    const drop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      setDragging(false);
+    };
+    const dropped = (e: Event) => dropRef.current((e as CustomEvent<DropDetail>).detail);
+    window.addEventListener("dragenter", enter);
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("drop", drop);
+    window.addEventListener("audiosphere:drop", dropped);
+    return () => {
+      window.removeEventListener("dragenter", enter);
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("drop", drop);
+      window.removeEventListener("audiosphere:drop", dropped);
+    };
+  }, []);
+
+  const zoom = (factor: number) => setPxPerSec((p) => clampPps(p * factor));
+
+  // One window-level key handler that always sees the latest actions.
+  const actions = {
+    split: () => dispatch({ type: "split" }),
+    copy: () => dispatch({ type: "copy" }),
+    cut: () => dispatch({ type: "cut" }),
+    paste: () => dispatch({ type: "paste" }),
+    remove: () => dispatch({ type: "delete" }),
+    undo: () => dispatch({ type: "undo" }),
+    redo: () => dispatch({ type: "redo" }),
+    nudge: (delta: -1 | 1) => dispatch({ type: "nudge", delta }),
+    clear: () => dispatch({ type: "clearSelection" }),
+    save: saveProject,
+    open: () => (job ? undefined : openProject()),
+    faster: (up: boolean) => setSpeed((s) => stepSpeed(s, up ? 1 : -1)),
+    // Space plays whatever the person is working with: the synced waveforms, else the timeline
+    space: () => (syncOn ? playSynced() : actionsRef.current.play()),
+    play: () => {
+      audition.stop();
+      layerPlayer.pause();
+      const at = stateRef.current.playhead;
+      player.toggle(hearing ? toResultTime(at, cuts) : at);
+    },
+  };
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing = target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement;
+      const a = actionsRef.current;
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (key === "escape") return a.clear();
+      // Q slower, E faster (also while a drop-down has the focus, where they would only jump to an item)
+      if ((key === "q" || key === "e") && !mod && !e.altKey && !(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
+        e.preventDefault();
+        return a.faster(key === "e");
+      }
+      if (typing) return;
+      if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        // A focused button would also "click" on Space release: drop its focus.
+        if (target instanceof HTMLButtonElement) target.blur();
+        return a.space();
+      }
+      if (mod && key === "z") return void (e.preventDefault(), e.shiftKey ? a.redo() : a.undo());
+      if (mod && key === "y") return void (e.preventDefault(), a.redo());
+      if (mod && key === "s") return void (e.preventDefault(), a.save());
+      if (mod && key === "o") return void (e.preventDefault(), a.open());
+      if (mod && key === "c") return void (e.preventDefault(), a.copy());
+      if (mod && key === "x") return void (e.preventDefault(), a.cut());
+      if (mod && key === "v") return void (e.preventDefault(), a.paste());
+      if (mod || e.shiftKey) return;
+      if (e.altKey && (key === "arrowleft" || key === "arrowright")) {
+        e.preventDefault();
+        return a.nudge(key === "arrowleft" ? -1 : 1);
+      }
+      if (e.altKey) return;
+      if (key === "s") return a.split();
+      if (key === "delete" || key === "backspace") return void (e.preventDefault(), a.remove());
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const used = clips.map((c) => state.sources[c.source]).filter((s) => s !== undefined);
+  const exportSize =
+    used.length === 0
+      ? ""
+      : `≈ ${formatBytes(
+          estimateBytes(
+            format,
+            timelineDuration(clips) / exportSpeed,
+            Math.max(...used.map((s) => s.sampleRate)),
+            used.every((s) => s.channels === 1) ? 1 : 2,
+          ),
+        )}`;
+  const sharedGain =
+    selectedClips.length > 0 && selectedClips.every((c) => c.gainDb === selectedClips[0]!.gainDb)
+      ? selectedClips[0]!.gainDb
+      : null;
+  const voiceClips = selectedClips.filter((c) => state.sources[c.source]?.origin);
+  const sharedMix =
+    voiceClips.length > 0 && voiceClips.every((c) => c.wet === voiceClips[0]!.wet)
+      ? Math.round(voiceClips[0]!.wet * 100)
+      : null;
+  const duration = useMemo(() => timelineDuration(clips), [clips]);
+  const sourceList = state.sourceOrder.map((id) => state.sources[id]!);
+  const busy = job !== null;
+
+  return (
+    <div className="app">
+      <Toolbar
+        playing={player.playing}
+        canPlay={clips.length > 0}
+        onPlay={actions.play}
+        mode={mode}
+        canCompare={canCompare}
+        onMode={setCompareMode}
+        showOriginal={showOriginal}
+        onShowOriginal={setShowOriginal}
+        playhead={state.playhead}
+        duration={duration}
+        canSplit={clips.length > 0}
+        hasSelection={hasTarget}
+        canIsolate={hasTarget && !busy}
+        canUndo={canUndoState(state)}
+        canRedo={canRedoState(state)}
+        gainDb={sharedGain}
+        canMix={voiceClips.length > 0}
+        mixPercent={sharedMix}
+        onMix={(percent) => dispatch({ type: "wet", wet: percent / 100 })}
+        busy={busy}
+        hasClips={clips.length > 0}
+        format={format}
+        onFormat={setFormat}
+        exportSize={exportSize}
+        speed={speed}
+        onSpeed={setSpeed}
+        exportSpeed={exportSpeed}
+        onExportSpeed={setExportSpeed}
+        onSplit={actions.split}
+        onDelete={actions.remove}
+        onIsolate={askIsolateSelection}
+        onSplitAt={() => setSplitDialog(true)}
+        canPaste={state.clipboard.length > 0}
+        canCombine={selectedClips.length >= 2 && !busy}
+        onCopy={actions.copy}
+        onCut={actions.cut}
+        onPaste={actions.paste}
+        onCombine={combineSelection}
+        onUndo={actions.undo}
+        onRedo={actions.redo}
+        onGain={(db) => dispatch({ type: "gain", db })}
+        onZoom={zoom}
+        onFit={() => setFitToken((t) => t + 1)}
+        onExport={exportAudio}
+        onSave={saveProject}
+        onOpen={openProject}
+        onOptions={() => setOptionsOpen(true)}
+        trimming={silence !== null}
+        canTrim={clips.length > 0 && job === null}
+        onTrim={() => setSilence((open) => (open ? null : DEFAULT_SILENCE))}
+      />
+      <Library
+        sources={sourceList}
+        busy={busy}
+        onImport={importAudio}
+        onInsert={insertSource}
+        onIsolate={askIsolate}
+        onExport={exportSource}
+        onRemove={removeSource}
+        removeBlocker={(id) => removeBlocker(state, id)}
+        playingId={audition.playingId}
+        viewingIds={views.map((v) => v.id)}
+        onView={toggleView}
+        onAudition={auditionSource}
+      />
+      <main className="stage">
+        {silence && trim && (
+          <SilenceBar
+            settings={silence}
+            thresholdDb={trim.thresholdDb}
+            scope={trim.scope}
+            ready={trim.ready}
+            removed={trim.plan.removed}
+            total={trim.plan.total}
+            cuts={trim.plan.cuts.length}
+            onChange={(next) => setSilence({ ...silence, ...next })}
+            onApply={() => {
+              dispatch({ type: "trimSilence", pieces: trim.plan.pieces });
+              notify("info", `Removed ${formatDuration(trim.plan.removed)} of silence (Ctrl+Z puts it back).`);
+              setSilence(null);
+            }}
+            onCancel={() => setSilence(null)}
+          />
+        )}
+        <Timeline
+          clips={clips}
+          sources={state.sources}
+          peaks={peaks}
+          selected={state.selected}
+          playhead={state.playhead}
+          pxPerSec={pxPerSec}
+          fitToken={fitToken}
+          onZoomTo={(value) => setPxPerSec(clampPps(value))}
+          onSeek={(t) => {
+            dispatch({ type: "seek", t });
+            player.seek(hearing ? toResultTime(t, cuts) : t);
+          }}
+          onSelect={(id, toggle) => dispatch({ type: "select", id, toggle })}
+          onClearSelection={() => dispatch({ type: "clearSelection" })}
+          onTrim={(id, edge, value) => dispatch({ type: "trim", id, edge, value })}
+          onMove={(id, toIndex) => dispatch({ type: "move", id, toIndex })}
+          range={state.range}
+          cuts={cuts}
+          showOriginal={showOriginal && canCompare}
+          onRange={(start, end) => dispatch({ type: "setRange", start, end })}
+        />
+        {layerList.length > 0 && (
+          <WaveViewer
+            layers={layerList}
+            peaks={peaks}
+            layout={layout}
+            onLayout={setLayout}
+            transport={transport}
+            sync={{
+              on: syncOn,
+              onToggle: toggleSync,
+              heard: heardNow,
+              onHear: setHear,
+              onOffset: (id, seconds) => setOffsets({ ...offsets, [id]: Math.max(0, Number.isFinite(seconds) ? seconds : 0) }),
+              onPlayPause: playSynced,
+            }}
+            onRemove={toggleView}
+            onClose={() => {
+              layerPlayer.pause();
+              setSync(false);
+              setViews([]);
+            }}
+          />
+        )}
+        <p className="hint muted">
+          Click the ruler to place the playhead · <kbd>Space</kbd> play · <kbd>Q</kbd>/<kbd>E</kbd> slower/faster · <kbd>S</kbd> split · <kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>X</kbd>/<kbd>V</kbd> copy, cut, paste ·{" "}
+          <kbd>Del</kbd> delete ·{" "}
+          <kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> or drag to reorder · <kbd>Ctrl</kbd>+wheel zoom
+        </p>
+      </main>
+      <footer className="status">
+        <span className="muted hardware">
+          {hardware === null
+            ? "Starting engine…"
+            : hardware.device === "cuda"
+              ? `GPU · ${hardware.name}`
+              : "CPU · isolating long recordings can take a while"}
+        </span>
+        {job && <JobBar job={job} onCancel={cancelJob} />}
+      </footer>
+      {splitDialog && (
+        <SplitDialog
+          duration={duration}
+          playhead={state.playhead}
+          onCancel={() => setSplitDialog(false)}
+          onApply={(times) => {
+            dispatch({ type: "splitAtTimes", times });
+            setSplitDialog(false);
+          }}
+        />
+      )}
+      {optionsOpen && api && (
+        <OptionsDialog
+          api={api}
+          job={job}
+          onInstall={installGpu}
+          onCancelJob={cancelJob}
+          onClose={() => setOptionsOpen(false)}
+        />
+      )}
+      {modelsOpen && api && (
+        <ModelsDialog
+          api={api}
+          methods={methods}
+          sources={sourceList}
+          job={job}
+          onTest={testModel}
+          onCancelJob={cancelJob}
+          onRescan={refreshMethods}
+          onMethods={setMethods}
+          onClose={() => setModelsOpen(false)}
+        />
+      )}
+      {choosing && !modelsOpen && methods.length > 0 && (
+        <IsolateDialog
+          methods={methods}
+          target={choosing.target}
+          seconds={choosing.seconds}
+          hardware={hardware}
+          initial={lastMethod()}
+          onRun={choosing.run}
+          onCancel={() => setChoosing(null)}
+          onModels={() => setModelsOpen(true)}
+        />
+      )}
+      {dragging && (
+        <div className="drop-overlay" aria-hidden="true">
+          Drop audio files to import them
+        </div>
+      )}
+      {missing && (
+        <Relink missing={missing} busy={false} onLocate={locateMissing} onCancel={() => setMissing(null)} />
+      )}
+      {notice && (
+        <div className={`notice ${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"}>
+          <span>{notice.text}</span>
+          <button type="button" className="btn icon" aria-label="Dismiss message" onClick={() => setNotice(null)}>
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
