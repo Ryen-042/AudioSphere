@@ -101,12 +101,12 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, axis: nu
   }
 }
 
-function Canvas({ width, height, axis, layers }: { width: number; height: number; axis: number; layers: Drawn[] }) {
+function Canvas({ width, height, axis, layers, label }: { width: number; height: number; axis: number; layers: Drawn[]; label: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     if (ref.current) draw(ref.current, width, height, axis, layers);
   });
-  return <canvas ref={ref} style={{ width, height }} />;
+  return <canvas ref={ref} style={{ width, height }} role="img" aria-label={label} />;
 }
 
 /**
@@ -270,11 +270,11 @@ export function WaveViewer({ layers, peaks, layout, onLayout, transport, sync, o
               style={{ ["--layer" as string]: LAYER_COLORS[layer.color] }}
               data-layer={layer.source.id}
             >
-              <Canvas width={width} height={STACK_HEIGHT} axis={axis} layers={[drawn(layer)]} />
+              <Canvas width={width} height={STACK_HEIGHT} axis={axis} layers={[drawn(layer)]} label={`Waveform of ${layer.source.name}`} />
             </div>
           ))
         ) : (
-          <Canvas width={width} height={OVERLAY_HEIGHT} axis={axis} layers={layers.map(drawn)} />
+          <Canvas width={width} height={OVERLAY_HEIGHT} axis={axis} layers={layers.map(drawn)} label={`Waveforms of ${layers.length} files drawn over each other`} />
         )}
         {transport && <div className="wave-head" style={{ left: `${Math.min(shownTime / axis, 1) * 100}%` }} />}
       </div>

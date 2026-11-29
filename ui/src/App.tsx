@@ -21,6 +21,7 @@ import { LAYER_COLORS, defaultOffset, layerAxis, nextLayerColor } from "./wavefo
 import { IsolateDialog } from "./IsolateDialog.tsx";
 import { ModelsDialog } from "./ModelsDialog.tsx";
 import { OptionsDialog } from "./OptionsDialog.tsx";
+import { watchDialogs } from "./modalFocus.ts";
 import { actionFor, bindings, comboOf, showCombo } from "./shortcuts.ts";
 import type { ShortcutId } from "./shortcuts.ts";
 import { SilenceBar, DEFAULT_SILENCE, type SilenceSettings } from "./SilenceBar.tsx";
@@ -110,6 +111,7 @@ export function App() {
     system.addEventListener("change", apply);
     return () => system.removeEventListener("change", apply);
   }, [prefs.theme]);
+  useEffect(watchDialogs, []);
   const keys = useMemo(() => bindings(prefs.shortcuts), [prefs.shortcuts]);
   // sizes while a divider is being dragged (saved when it is let go)
   const [liveWidth, setLiveWidth] = useState<number | null>(null);

@@ -344,7 +344,27 @@ export function Timeline(p: Props) {
     if (e.key === "Enter") { // Space is reserved for play/pause
       e.preventDefault();
       p.onSelect(clip.id, e.ctrlKey || e.metaKey || e.shiftKey);
+      return;
     }
+    // ← → (Home, End) move between the clips; Shift+Enter or Ctrl+Enter adds one to the selection
+    if (e.altKey || e.ctrlKey || e.metaKey || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    const at = clips.findIndex((c) => c.id === clip.id);
+    const to = e.key === "Home" ? 0 : e.key === "End" ? clips.length - 1 : at + (e.key === "ArrowLeft" ? -1 : 1);
+    const next = clips[Math.min(Math.max(to, 0), clips.length - 1)];
+    if (!next) return;
+    const buttons = e.currentTarget.parentElement?.querySelectorAll<HTMLElement>("button.clip");
+    buttons?.[clips.indexOf(next)]?.focus();
+    p.onSelect(next.id, e.shiftKey);
+  };
+
+  /** The playhead from the keyboard (the ruler is a slider). */
+  const onRulerKey = (e: KeyboardEvent) => {
+    const step = e.shiftKey ? 10 : 1;
+    const to = e.key === "ArrowLeft" ? playhead - step : e.key === "ArrowRight" ? playhead + step : e.key === "Home" ? 0 : e.key === "End" ? total : null;
+    if (to === null || e.altKey || e.ctrlKey || e.metaKey) return;
+    e.preventDefault();
+    p.onSeek(Math.min(Math.max(to, 0), total));
   };
 
   return (
@@ -363,7 +383,15 @@ export function Timeline(p: Props) {
           style={{ height: RULER_H }}
           onPointerDown={scrub}
           onPointerMove={scrubMove}
-          aria-label="Timeline ruler. Click or drag to move the playhead."
+          role="slider"
+          tabIndex={0}
+          aria-label="Playhead position"
+          aria-valuemin={0}
+          aria-valuemax={Math.max(total, 0)}
+          aria-valuenow={Math.min(playhead, total)}
+          aria-valuetext={formatTime(Math.min(playhead, total))}
+          title="Click or drag to move the playhead. With the keyboard: ← → 1 second (Shift 10 s), Home and End."
+          onKeyDown={onRulerKey}
         >
           {ticks.map((t) => (
             <div key={t} className="tick" style={{ left: t * pps }}>
@@ -383,7 +411,8 @@ export function Timeline(p: Props) {
           onDrop={onDrop}
           onDragLeave={() => setDropIndex(null)}
         >
-          <canvas ref={canvasRef} className="waves" style={{ width: view.width, height: trackH }} />
+          <canvas ref={canvasRef} className="waves" style={{ width: view.width, height: trackH }} role="img"
+            aria-label={clips.length === 0 ? "Timeline waveform: no clips yet" : `Timeline waveform: ${clips.length} clip${clips.length === 1 ? "" : "s"}, ${formatTime(total)} long. Use the clip buttons to select.`} />
           {clips.map((clip, i) => {
             const width = Math.max(clipDuration(clip) * pps, 2);
             const source = sources[clip.source];
