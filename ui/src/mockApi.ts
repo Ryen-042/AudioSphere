@@ -153,6 +153,13 @@ export const mockApi: Api = {
   open_gpu_downloads: () => delay(undefined),
   restart_app: () => delay(undefined),
   remove_source: () => delay(undefined),
+  set_dirty: () => delay(undefined),
+  autosave: () => delay(undefined),
+  recovery_info: () => delay(null),
+  restore_recovery: () => delay({ sources: [], clips: [] }),
+  discard_recovery: () => delay(undefined),
+  recent_projects: () => delay([{ name: "Episode 12", folder: "C:\\Projects" }, { name: "Interview cut", folder: "C:\\Projects" }]),
+  open_recent: () => delay(null),
 
   models_folder: () => delay("C:\\AudioSphere\\models\\separation"),
   open_models_folder: () => delay(undefined),

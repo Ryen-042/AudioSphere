@@ -7,7 +7,8 @@ import { peakRange } from "./waveform.ts";
 import type { Clip, Range, Source } from "./types.ts";
 
 const RULER_H = 30;
-const TRACK_H = 150;
+const MIN_TRACK_H = 110;
+const MAX_TRACK_H = 600;
 export const MIN_PPS = 1;
 export const MAX_PPS = 4000;
 
@@ -40,7 +41,9 @@ export function Timeline(p: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [view, setView] = useState({ width: 800, left: 0 });
+  const [view, setView] = useState({ width: 800, left: 0, height: 0 });
+  // the waveform fills the height the timeline is given (see .timeline in the stylesheet)
+  const trackH = Math.min(MAX_TRACK_H, Math.max(MIN_TRACK_H, view.height - RULER_H - 16));
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const dragId = useRef<string | null>(null);
   // Dragging on the waveform highlights a range (kept in the app state once released).
@@ -67,7 +70,7 @@ export function Timeline(p: Props) {
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const measure = () => setView((v) => ({ ...v, width: el.clientWidth }));
+    const measure = () => setView((v) => ({ ...v, width: el.clientWidth, height: el.clientHeight }));
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
@@ -134,13 +137,13 @@ export function Timeline(p: Props) {
     if (!canvas || !ctx) return;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(view.width * dpr);
-    canvas.height = Math.round(TRACK_H * dpr);
+    canvas.height = Math.round(trackH * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const css = getComputedStyle(canvas);
     const normal = css.getPropertyValue("--wave").trim() || "#6ea8ff";
     const picked = css.getPropertyValue("--wave-selected").trim() || "#ffffff";
     const original = css.getPropertyValue("--wave-original").trim() || "rgba(255, 180, 84, 0.7)";
-    const mid = TRACK_H / 2;
+    const mid = trackH / 2;
     const amp = mid - 16;
     clips.forEach((clip, i) => {
       const x0 = starts[i]! * pps;
@@ -178,7 +181,7 @@ export function Timeline(p: Props) {
         ctx.fillRect(x - view.left, top, 1, Math.max(1, bottom - top));
       }
     });
-  }, [clips, starts, peaks, selectedSet, pps, view, sources, p.showOriginal]);
+  }, [clips, starts, peaks, selectedSet, pps, view, trackH, sources, p.showOriginal]);
 
   const timeAt = (clientX: number): number => {
     const rect = contentRef.current?.getBoundingClientRect();
@@ -311,7 +314,7 @@ export function Timeline(p: Props) {
 
         <div
           className="track"
-          style={{ height: TRACK_H }}
+          style={{ height: trackH }}
           onPointerDown={beginRange}
           onPointerMove={moveRange}
           onPointerUp={(e) => endRange(e, true)}
@@ -320,7 +323,7 @@ export function Timeline(p: Props) {
           onDrop={onDrop}
           onDragLeave={() => setDropIndex(null)}
         >
-          <canvas ref={canvasRef} className="waves" style={{ width: view.width, height: TRACK_H }} />
+          <canvas ref={canvasRef} className="waves" style={{ width: view.width, height: trackH }} />
           {clips.map((clip, i) => {
             const width = Math.max(clipDuration(clip) * pps, 2);
             const source = sources[clip.source];
@@ -419,14 +422,18 @@ export function Timeline(p: Props) {
             <div className="drop-indicator" style={{ left: edges[dropIndex]! * pps }} />
           )}
           {clips.length === 0 && (
-            <div className="empty" style={{ width: view.width }}>
-              <p>Your timeline is empty.</p>
-              <p className="muted">Import audio (or drop files here), then insert it from the library.</p>
+            <div className="empty" style={{ width: view.width, height: trackH, marginTop: -trackH }}>
+              <p><b>Your timeline is empty.</b></p>
+              <ol className="steps muted">
+                <li>Import audio: press Import, or drop files on this window.</li>
+                <li>Insert a file from the library into the timeline.</li>
+                <li>Select a part, then Isolate a voice or Trim silence, and Export.</li>
+              </ol>
             </div>
           )}
         </div>
 
-        <div className="playhead" style={{ left: playhead * pps, height: RULER_H + TRACK_H }}>
+        <div className="playhead" style={{ left: playhead * pps, height: RULER_H + trackH }}>
           <div className="playhead-head" />
         </div>
       </div>

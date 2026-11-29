@@ -25,6 +25,17 @@ export interface Api {
   open_gpu_downloads(): Promise<void>;
   restart_app(): Promise<void>;
   remove_source(sourceId: string): Promise<void>;
+  /** Tells the engine whether the timeline has unsaved edits (it asks before closing or opening over them). */
+  set_dirty(dirty: boolean): Promise<void>;
+  /** Keeps an automatic copy of the timeline. */
+  autosave(clips: ClipDto[]): Promise<void>;
+  /** When an automatic copy was written (seconds since 1970), if there is one to offer. */
+  recovery_info(): Promise<{ modified: number } | null>;
+  restore_recovery(): Promise<OpenResult>;
+  discard_recovery(): Promise<void>;
+  /** The projects opened or saved last, newest first. */
+  recent_projects(): Promise<{ name: string; folder: string }[]>;
+  open_recent(index: number): Promise<OpenResult | null>;
   /** The folder to copy extra isolation models into. */
   models_folder(): Promise<string>;
   open_models_folder(): Promise<void>;

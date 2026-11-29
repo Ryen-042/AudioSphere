@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 
@@ -663,3 +664,50 @@ def test_a_file_can_be_removed_from_the_library_unless_others_come_from_it(api, 
     assert set(api._sources) == {result["background"]["id"]}
     with pytest.raises(ValueError, match="Unknown"):
         api.remove_source(imported["id"])
+
+
+def test_the_automatic_copy_brings_the_timeline_back(api, imported, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    assert api.recovery_info() is None
+    api.autosave([full_clip(imported)])
+    assert api.recovery_info()["modified"] > 0
+    fresh = Api(isolator=FakeIsolator())
+    restored = fresh.restore_recovery()
+    assert len(restored["clips"]) == 1 and restored["sources"][0]["name"] == "talk.wav"
+    api.discard_recovery()
+    assert api.recovery_info() is None
+    api.discard_recovery()  # nothing left: not an error
+
+
+def test_unsaved_edits_are_asked_about_only_when_there_are_some(api):
+    asked = []
+
+    class Window:
+        def create_confirmation_dialog(self, title, message):
+            asked.append(title)
+            return False
+
+    api._attach(Window())
+    assert api._on_closing() is True and asked == []  # nothing unsaved: closes
+    api.set_dirty(True)
+    assert api._on_closing() is False and asked == ["Unsaved changes"]  # declined: stays open
+    assert api.open_project() is None  # declined: nothing is asked of the file dialog
+
+
+def test_recent_projects_are_remembered_newest_first(api, imported, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    assert api.recent_projects() == []
+    first, second = str(tmp_path / "first.asproj"), str(tmp_path / "second.asproj")
+    for path in (first, second):
+        api._write_project([full_clip(imported)], path)
+        api._remember(path)
+    api._remember(first)  # used again: moves to the top, no duplicate
+    assert [r["name"] for r in api.recent_projects()] == ["first", "second"]
+    opened = api.open_recent(1)
+    assert len(opened["clips"]) == 1
+    assert [r["name"] for r in api.recent_projects()] == ["second", "first"]
+    os.unlink(first)
+    assert [r["name"] for r in api.recent_projects()] == ["second"]  # gone files drop out
+    for bad in (5, -1, True, "0"):
+        with pytest.raises(ValueError):
+            api.open_recent(bad)

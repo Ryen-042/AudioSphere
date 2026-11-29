@@ -37,6 +37,7 @@ def main() -> None:
             api._on_drop, prevent_default=True)  # pylint: disable=protected-access
 
     window.events.loaded += accept_drops
+    window.events.closing += api._on_closing  # pylint: disable=protected-access
     # The UI is served over local http: module scripts do not load from file://.
     webview.start(http_server=True, debug=bool(dev_url))
 

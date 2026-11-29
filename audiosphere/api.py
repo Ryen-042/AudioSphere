@@ -28,7 +28,7 @@ from audiosphere.engine.jobs import Jobs
 from audiosphere.engine.media import Source
 from audiosphere.engine.preview import PreviewServer
 from audiosphere.engine.project import Clip, parse_clips
-from audiosphere.paths import combined_dir, isolated_dir
+from audiosphere.paths import combined_dir, isolated_dir, recovery_file
 
 PROJECT_VERSION = 1
 _MAX_PARTS = 100
@@ -54,6 +54,7 @@ _AUDIO_TYPES = (
     "*.wma;*.mp4;*.mov;*.mkv;*.webm)",
     "All files (*.*)",
 )
+_MAX_RECENT = 8
 _PROJECT_TYPES = ("AudioSphere project (*.asproj)",)
 
 
@@ -91,11 +92,25 @@ class Api:
         self._layer_preview = PreviewServer()
         # a project waiting for missing files: (document, relocated paths)
         self._pending: tuple[dict[str, Any], dict[str, str]] | None = None
+        self._dirty = False  # the timeline has edits that are not saved in a project
         self._next_id = 1
         self._combined = 0  # numbers the "Combined n" files
 
     def _attach(self, window: webview.Window) -> None:
         self._window = window
+
+    def _confirm_discard(self, question: str) -> bool:
+        """True if nothing unsaved would be lost, or the person agrees to it. The
+        automatic copy stays on disk, so the work is offered back at the next start."""
+        if not self._dirty or self._window is None:
+            return True
+        return bool(self._window.create_confirmation_dialog(
+            "Unsaved changes",
+            f"{question}\n\nThe timeline has changes that are not saved in a project. "
+            "They are kept automatically and offered back the next time AudioSphere starts."))
+
+    def _on_closing(self) -> bool:
+        return self._confirm_discard("Close AudioSphere?")
 
     # ----- source registry (internal) ------------------------------------
 
@@ -167,8 +182,10 @@ class Api:
             elif self._jobs.busy():
                 raise ValueError("Wait for the current task to finish before "
                                  "opening a project.")
+            elif not self._confirm_discard("Open this project?"):
+                return
             else:
-                result = {"opened": self._read_project(projects[0])}
+                result = {"opened": self._open_remembered(projects[0])}
         except ValueError as error:
             result = {"error": str(error)}
         if self._window is not None:
@@ -435,6 +452,7 @@ class Api:
         # the packaged program must not inherit this copy's start-up state
         subprocess.Popen(command, close_fds=True, creationflags=media.NO_WINDOW,
                          env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+        self._dirty = False  # the automatic copy brings the work back; no question
         if self._window is not None:
             self._window.destroy()
 
@@ -556,7 +574,33 @@ class Api:
         if not path.lower().endswith(".asproj"):
             path += ".asproj"
         self._write_project(clips, path)
+        self._remember(path)
         return path
+
+    # ----- API: recovery -------------------------------------------------
+
+    def set_dirty(self, dirty: bool) -> None:
+        """The UI says whether the timeline has unsaved edits (for the close and
+        open warnings)."""
+        self._dirty = bool(dirty)
+
+    def autosave(self, clips: Any) -> None:
+        """Keeps an automatic copy of the timeline, replaced on every call."""
+        self._write_project(clips, str(recovery_file()))
+
+    def recovery_info(self) -> dict[str, float] | None:
+        """When the automatic copy was written, if there is one to offer."""
+        try:
+            return {"modified": recovery_file().stat().st_mtime}
+        except OSError:
+            return None
+
+    def restore_recovery(self) -> dict[str, Any]:
+        """Opens the automatic copy (same result as ``open_project``)."""
+        return self._read_project(str(recovery_file()))
+
+    def discard_recovery(self) -> None:
+        recovery_file().unlink(missing_ok=True)
 
     def _write_project(self, clips: Any, path: str) -> None:
         sources = self._sources_snapshot()
@@ -583,10 +627,44 @@ class Api:
 
     def open_project(self) -> dict[str, Any] | None:
         assert self._window is not None
+        if not self._confirm_discard("Open another project?"):
+            return None
         path = _first(
             self._window.create_file_dialog(webview.FileDialog.OPEN,
                                             file_types=_PROJECT_TYPES))
-        return None if path is None else self._read_project(path)
+        return None if path is None else self._open_remembered(path)
+
+    def _open_remembered(self, path: str) -> dict[str, Any]:
+        opened = self._read_project(path)
+        self._remember(path)
+        return opened
+
+    def _remember(self, path: str) -> None:
+        """Puts a project at the top of the recent list."""
+        path = os.path.abspath(path)
+        listed = [p for p in self._recent_paths()
+                  if os.path.normcase(p) != os.path.normcase(path)]
+        gpu.save_settings(recentProjects=([path] + listed)[:_MAX_RECENT])
+
+    @staticmethod
+    def _recent_paths() -> list[str]:
+        found = gpu.load_settings().get("recentProjects")
+        return [p for p in found if isinstance(p, str) and os.path.isfile(p)] \
+            if isinstance(found, list) else []
+
+    def recent_projects(self) -> list[dict[str, str]]:
+        """The projects opened or saved last, newest first (files that are gone
+        are left out). ``open_recent`` takes a position in this list."""
+        return [{"name": Path(p).stem, "folder": str(Path(p).parent)}
+                for p in self._recent_paths()]
+
+    def open_recent(self, index: int) -> dict[str, Any] | None:
+        recent = self._recent_paths()
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(recent):
+            raise ValueError("That project is no longer in the list.")
+        if not self._confirm_discard("Open this project?"):
+            return None
+        return self._open_remembered(recent[index])
 
     def _read_project(self, path: str) -> dict[str, Any]:
         try:

@@ -60,6 +60,9 @@ interface Props {
   onExport(): void;
   onSave(): void;
   onOpen(): void;
+  /** Projects opened or saved lately, newest first. */
+  recent: { name: string; folder: string }[];
+  onOpenRecent(index: number): void;
   onOptions(): void;
   /** The silence trimmer is open (its panel shows above the timeline). */
   trimming: boolean;
@@ -88,6 +91,77 @@ function IconButton(props: {
       <Icon name={props.icon} />
       {props.text && <span>{props.text}</span>}
     </button>
+  );
+}
+
+/** Open a project, with a menu of the ones used lately. */
+function OpenButton(p: {
+  busy: boolean;
+  recent: { name: string; folder: string }[];
+  onOpen(): void;
+  onOpenRecent(index: number): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const escape = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  return (
+    <div className="split-button" ref={box}>
+      <button
+        type="button"
+        className="btn icon"
+        title="Open project (Ctrl+O)"
+        aria-label="Open project"
+        disabled={p.busy}
+        onClick={p.onOpen}
+      >
+        <Icon name="open" />
+        <span>Open</span>
+      </button>
+      <button
+        type="button"
+        className="btn icon chevron"
+        title="Recent projects"
+        aria-label="Recent projects"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={p.busy}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Icon name="chevron" size={14} />
+      </button>
+      {open && (
+        <div className="menu" role="menu">
+          {p.recent.length === 0 && <p className="menu-note muted">No recent projects yet.</p>}
+          {p.recent.map((r, i) => (
+            <button
+              key={`${r.folder}/${r.name}`}
+              type="button"
+              role="menuitem"
+              title={r.folder}
+              onClick={() => {
+                setOpen(false);
+                p.onOpenRecent(i);
+              }}
+            >
+              {r.name}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -183,10 +257,11 @@ export function Toolbar(p: Props) {
 
   return (
     <header className="toolbar" role="toolbar" aria-label="Editing tools">
+      <div className="toolbar-row">
       <div className="group">
-        <IconButton icon="open" label="Open project" shortcut="Ctrl+O" disabled={p.busy} onClick={p.onOpen} />
-        <IconButton icon="save" label="Save project" shortcut="Ctrl+S" disabled={!p.hasClips} onClick={p.onSave} />
-        <IconButton icon="settings" label="Options (GPU acceleration)" onClick={p.onOptions} />
+        <OpenButton busy={p.busy} recent={p.recent} onOpen={p.onOpen} onOpenRecent={p.onOpenRecent} />
+        <IconButton icon="save" label="Save project" shortcut="Ctrl+S" disabled={!p.hasClips} onClick={p.onSave} text="Save" />
+        <IconButton icon="settings" label="Options" onClick={p.onOptions} text="Options" />
       </div>
       <div className="group">
         <IconButton icon="undo" label="Undo" shortcut="Ctrl+Z" disabled={!p.canUndo} onClick={p.onUndo} />
@@ -247,9 +322,13 @@ export function Toolbar(p: Props) {
       </label>
       <label
         className="group gain"
-        title={p.canMix ? "How much isolated voice versus the original recording" : "Select an isolated voice clip"}
+        title={
+          p.canMix
+            ? "How much of the isolated voice versus the original recording is heard, in percent"
+            : "Select a clip made by Isolate to blend its voice with the original recording"
+        }
       >
-        <span>Voice</span>
+        <span>Voice mix</span>
         <input
           type="number"
           step={5}
@@ -265,6 +344,8 @@ export function Toolbar(p: Props) {
         />
         <span className="muted">%</span>
       </label>
+      </div>
+      <div className="toolbar-row">
       <div className="group">
         <button
           type="button"
@@ -370,6 +451,7 @@ export function Toolbar(p: Props) {
         <button type="button" className="btn primary" disabled={!p.hasClips || p.busy} onClick={p.onExport}>
           <Icon name="export" /> Export
         </button>
+      </div>
       </div>
     </header>
   );

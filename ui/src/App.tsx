@@ -8,6 +8,7 @@ import { JobBar } from "./JobBar.tsx";
 import { Library } from "./Library.tsx";
 import { useAudition } from "./audition.ts";
 import { usePlayer } from "./player.ts";
+import { RecoveryDialog } from "./RecoveryDialog.tsx";
 import { Relink } from "./Relink.tsx";
 import { WaveViewer, type Layout, type Transport } from "./WaveViewer.tsx";
 import { useLayerPlayer } from "./layerPlayer.ts";
@@ -71,6 +72,12 @@ export function App() {
   const [heardIds, setHeardIds] = useState<string[]>([]); // which of them are heard while synced
   const [offsets, setOffsets] = useState<Record<string, number>>({}); // start offsets set by hand
   const [showOriginal, setShowOriginal] = useState(false);
+  // Work found from a session that closed with unsaved edits (offered at start-up).
+  const [recovery, setRecovery] = useState<{ modified: number } | null>(null);
+  // The timeline as last saved or opened; anything else on it is unsaved work.
+  const [savedClips, setSavedClips] = useState<Clip[]>([]);
+  const [loadToken, setLoadToken] = useState<{ n: number; saved: boolean }>({ n: 0, saved: true });
+  const [recent, setRecent] = useState<{ name: string; folder: string }[]>([]);
   const [missing, setMissing] = useState<MissingFile[] | null>(null);
   const [format, setFormatState] = useState<Format>("wav");
   const formatChosen = useRef(false); // once the user picks one, imports stop choosing for them
@@ -220,6 +227,8 @@ export function App() {
     getApi().then((a) => {
       if (!alive) return;
       setApi(a);
+      a.recovery_info().then((r) => alive && setRecovery(r)).catch(() => {});
+      a.recent_projects().then((r) => alive && setRecent(r)).catch(() => {});
       a.hardware().then((h) => alive && setHardware(h)).catch(() => {});
       a.isolation_methods().then((m) => alive && setMethods(m)).catch(() => {});
     });
@@ -546,7 +555,11 @@ export function App() {
     attempt(async () => {
       if (!api || clips.length === 0) return;
       const path = await api.save_project(toDto(clips));
-      if (path) notify("info", `Project saved to ${path}`);
+      if (path) {
+        void api.recent_projects().then(setRecent).catch(() => {});
+        setSavedClips(clips);
+        notify("info", `Project saved to ${path}`);
+      }
     });
 
   const openProject = () =>
@@ -554,9 +567,18 @@ export function App() {
       if (!api) return;
       const opened = await api.open_project();
       if (opened) showOpened(opened);
+      void api.recent_projects().then(setRecent).catch(() => {});
     });
 
-  const showOpened = (opened: OpenResult) => {
+  const openRecent = (index: number) =>
+    attempt(async () => {
+      if (!api) return;
+      const opened = await api.open_recent(index);
+      if (opened) showOpened(opened);
+      void api.recent_projects().then(setRecent).catch(() => {});
+    });
+
+  const showOpened = (opened: OpenResult, saved = true) => {
     if ("missing" in opened) {
       setMissing(opened.missing.length > 0 ? opened.missing : null);
       return;
@@ -567,8 +589,47 @@ export function App() {
     peakRequested.current.clear();
     setPeaks({});
     dispatch({ type: "load", sources: opened.sources, clips: opened.clips });
+    setLoadToken((t) => ({ n: t.n + 1, saved }));
     setFitToken((t) => t + 1);
   };
+
+  // A project that was just opened is what is saved (a restored copy is not).
+  useEffect(() => {
+    if (loadToken.n > 0) setSavedClips(loadToken.saved ? clipsOf(stateRef.current) : []);
+  }, [loadToken]);
+
+  const dirty = clips.length > 0 && clips !== savedClips;
+  const wasDirty = useRef(false);
+  useEffect(() => {
+    if (!api) return;
+    void api.set_dirty(dirty).catch(() => {});
+    if (dirty) {
+      wasDirty.current = true;
+      // a moment after the last edit, keep an automatic copy
+      const timer = window.setTimeout(() => void api.autosave(toDto(clips)).catch(() => {}), 1500);
+      return () => window.clearTimeout(timer);
+    }
+    if (wasDirty.current) {
+      wasDirty.current = false;
+      void api.discard_recovery().catch(() => {}); // saved or emptied: nothing left to recover
+    }
+  }, [api, dirty, clips]);
+
+  const restoreRecovery = () =>
+    attempt(async () => {
+      setRecovery(null);
+      if (api) showOpened(await api.restore_recovery(), false);
+    });
+  const discardRecovery = () => {
+    setRecovery(null);
+    void api?.discard_recovery().catch(() => {});
+  };
+  const restartApp = () =>
+    attempt(async () => {
+      if (!api) return;
+      if (dirty) await api.autosave(toDto(clips)); // brought back by the start-up offer
+      await api.restart_app();
+    });
 
   const locateMissing = (id: string) =>
     attempt(async () => {
@@ -762,6 +823,8 @@ export function App() {
         onExport={exportAudio}
         onSave={saveProject}
         onOpen={openProject}
+        recent={recent}
+        onOpenRecent={openRecent}
         onOptions={() => setOptionsOpen(true)}
         trimming={silence !== null}
         canTrim={clips.length > 0 && job === null}
@@ -877,6 +940,7 @@ export function App() {
           api={api}
           job={job}
           onInstall={installGpu}
+          onRestart={restartApp}
           onCancelJob={cancelJob}
           onClose={() => setOptionsOpen(false)}
         />
@@ -911,6 +975,7 @@ export function App() {
           Drop audio files to import them
         </div>
       )}
+      {recovery && <RecoveryDialog modified={recovery.modified} onRestore={restoreRecovery} onDiscard={discardRecovery} />}
       {missing && (
         <Relink missing={missing} busy={false} onLocate={locateMissing} onCancel={() => setMissing(null)} />
       )}

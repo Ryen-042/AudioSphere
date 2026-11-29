@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { formatDuration } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import type { Source } from "./types.ts";
@@ -15,13 +16,96 @@ interface Props {
   /** The file being auditioned, if any. */
   playingId: string | null;
   onAudition(id: string): void;
-  /** The file whose waveform is shown below the timeline, if any. */
   /** Files whose waveform is shown below the timeline (several can be, to compare them). */
   viewingIds: string[];
   onView(id: string): void;
 }
 
 const channelLabel = (n: number) => (n === 1 ? "mono" : n === 2 ? "stereo" : `${n} ch`);
+
+/** Files made by Isolate sit under the file they came from. */
+function arrange(sources: Source[]): { source: Source; from: Source | null }[] {
+  const byId = new Map(sources.map((s) => [s.id, s]));
+  const isChild = (s: Source) => s.origin !== null && byId.has(s.origin);
+  const rows: { source: Source; from: Source | null }[] = [];
+  for (const root of sources.filter((s) => !isChild(s))) {
+    rows.push({ source: root, from: null });
+    for (const child of sources.filter((s) => s.origin === root.id)) rows.push({ source: child, from: root });
+  }
+  return rows;
+}
+
+/** The less common actions of one file, behind a "More" button. */
+function MoreMenu({ source, busy, onView, viewing, onExport, onRemove, blocker }: {
+  source: Source;
+  busy: boolean;
+  viewing: boolean;
+  onView(): void;
+  onExport(): void;
+  onRemove(): void;
+  blocker: string | null;
+}) {
+  const [open, setOpen] = useState<{ right: number; top?: number; bottom?: number } | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  // The list scrolls and would clip the menu, so it is placed on the screen, above or below the button.
+  const toggle = () => {
+    if (open) return setOpen(null);
+    const rect = box.current!.getBoundingClientRect();
+    const below = window.innerHeight - rect.bottom > 170;
+    setOpen({ right: Math.max(8, window.innerWidth - rect.right), ...(below ? { top: rect.bottom + 4 } : { bottom: window.innerHeight - rect.top + 4 }) });
+  };
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(null);
+    };
+    const escape = (e: KeyboardEvent) => e.key === "Escape" && setOpen(null);
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+  const choose = (action: () => void) => () => {
+    setOpen(null);
+    action();
+  };
+  return (
+    <div className="more" ref={box}>
+      <button
+        type="button"
+        className="btn small"
+        aria-haspopup="menu"
+        aria-expanded={open !== null}
+        aria-label={`More actions for ${source.name}`}
+        title="More actions"
+        onClick={toggle}
+      >
+        <Icon name="more" size={14} />
+      </button>
+      {open && (
+        <div className="menu fixed" role="menu" style={open}>
+          <button type="button" role="menuitem" onClick={choose(onView)}
+            title="Show its waveform below the timeline (show several to compare them)">
+            {viewing ? "Hide waveform" : "Show waveform"}
+          </button>
+          {source.generated && (
+            <button type="button" role="menuitem" disabled={busy} onClick={choose(onExport)}
+              title="Export this file as it is, in the format chosen in the toolbar">
+              Export this file…
+            </button>
+          )}
+          <button type="button" role="menuitem" disabled={blocker !== null} onClick={choose(onRemove)}>
+            Remove from library
+          </button>
+          {blocker && <p className="menu-note muted">{blocker}</p>}
+          {!blocker && <p className="menu-note muted">The file itself is not deleted.</p>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function Library({ sources, busy, onImport, onInsert, onIsolate, onExport, onRemove, removeBlocker, playingId, onAudition, viewingIds, onView }: Props) {
   return (
@@ -36,14 +120,15 @@ export function Library({ sources, busy, onImport, onInsert, onIsolate, onExport
         <p className="muted pad">Imported audio appears here. Supports WAV, MP3, FLAC, M4A, OGG and video files.</p>
       ) : (
         <ul className="source-list">
-          {sources.map((source) => (
-            <li key={source.id} className="source">
+          {arrange(sources).map(({ source, from }) => (
+            <li key={source.id} className={from ? "source derived" : "source"}>
               <div className="source-name" title={source.name}>
                 {source.name}
               </div>
               <div className="muted source-meta">
                 {formatDuration(source.duration)} · {channelLabel(source.channels)} ·{" "}
                 {(source.sampleRate / 1000).toFixed(source.sampleRate % 1000 ? 1 : 0)} kHz
+                {from && <> · made from {from.name}</>}
               </div>
               <div className="source-actions">
                 <button
@@ -55,19 +140,6 @@ export function Library({ sources, busy, onImport, onInsert, onIsolate, onExport
                 >
                   <Icon name={playingId === source.id ? "pause" : "play"} size={14} />{" "}
                   {playingId === source.id ? "Pause" : "Play"}
-                </button>
-                <button
-                  type="button"
-                  className="btn small"
-                  aria-pressed={viewingIds.includes(source.id)}
-                  onClick={() => onView(source.id)}
-                  title={
-                    viewingIds.includes(source.id)
-                      ? "Hide its waveform"
-                      : "Show its waveform below the timeline (show several to compare them)"
-                  }
-                >
-                  <Icon name="wave" size={14} /> Waveform
                 </button>
                 <button
                   type="button"
@@ -86,26 +158,15 @@ export function Library({ sources, busy, onImport, onInsert, onIsolate, onExport
                 >
                   <Icon name="wave" size={14} /> Isolate…
                 </button>
-                <button
-                  type="button"
-                  className="btn small"
-                  disabled={removeBlocker(source.id) !== null}
-                  onClick={() => onRemove(source.id)}
-                  title={removeBlocker(source.id) ?? "Remove this file from the library (the file itself is not deleted)"}
-                >
-                  <Icon name="trash" size={14} /> Remove
-                </button>
-                {source.generated && (
-                  <button
-                    type="button"
-                    className="btn small"
-                    disabled={busy}
-                    onClick={() => onExport(source.id)}
-                    title="Export this file as it is, in the format chosen in the toolbar"
-                  >
-                    <Icon name="export" size={14} /> Export
-                  </button>
-                )}
+                <MoreMenu
+                  source={source}
+                  busy={busy}
+                  viewing={viewingIds.includes(source.id)}
+                  onView={() => onView(source.id)}
+                  onExport={() => onExport(source.id)}
+                  onRemove={() => onRemove(source.id)}
+                  blocker={removeBlocker(source.id)}
+                />
               </div>
             </li>
           ))}

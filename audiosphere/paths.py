@@ -42,5 +42,10 @@ def gpu_dir() -> Path:
     return path
 
 
+def recovery_file() -> Path:
+    """The automatic copy of the project being edited (see ``Api.autosave``)."""
+    return data_dir() / "recovery.asproj"
+
+
 def settings_file() -> Path:
     return data_dir() / "settings.json"

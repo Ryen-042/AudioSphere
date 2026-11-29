@@ -56,16 +56,17 @@ kbd {
 .app {
   height: 100%;
   display: grid;
-  grid-template-columns: 290px 1fr;
+  grid-template-columns: 320px 1fr;
   grid-template-rows: auto 1fr auto;
 }
 
 /* Toolbar */
 .toolbar {
   grid-column: 1 / -1;
-  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  display: flex; flex-direction: column; gap: 6px;
   padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
 }
+.toolbar-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .group { display: flex; align-items: center; gap: 4px; }
 .group + .group { padding-left: 14px; border-left: 1px solid var(--border); }
 .gain span:first-child { color: var(--muted); margin-right: 6px; }
@@ -115,14 +116,15 @@ input[type="number"]:disabled, select:disabled { opacity: 0.5; }
 .source:hover { background: var(--raised); }
 .source-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .source-meta { font-size: 12.5px; margin: 2px 0 8px; }
-.source-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.source-actions { display: flex; gap: 4px; flex-wrap: wrap; }
 
 /* Stage / timeline */
 .stage { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 14px; gap: 10px; }
 .timeline {
   position: relative; overflow-x: auto; overflow-y: hidden;
   border: 1px solid var(--border); border-radius: var(--radius); background: var(--track);
-  flex: 0 0 auto;
+  /* fills the height the other panels leave, within limits (the waveform follows) */
+  flex: 1 1 0; min-height: 190px; max-height: 640px;
 }
 .timeline-content { position: relative; }
 .ruler {
@@ -187,8 +189,9 @@ input[type="number"]:disabled, select:disabled { opacity: 0.5; }
 .trim-handle:hover::after, .trim-handle:focus-visible::after, .trim-handle.selected::after { opacity: 1; }
 .drop-indicator { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: var(--playhead); pointer-events: none; z-index: 3; }
 /* Sits over the (sticky, viewport-wide) canvas: pulled up by the track height. */
+.steps { margin: 6px 0 0; padding: 0; list-style-position: inside; text-align: left; line-height: 1.7; }
 .empty {
-  position: sticky; left: 0; height: 150px; margin-top: -150px;
+  position: sticky; left: 0;
   display: grid; place-content: center; text-align: center; gap: 4px; pointer-events: none;
 }
 
@@ -221,6 +224,10 @@ input[type="number"]:disabled, select:disabled { opacity: 0.5; }
   display: grid; border: 1px solid var(--border); border-radius: var(--radius); background: var(--raised);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
 }
+.menu.fixed { position: fixed; left: auto; top: auto; }
+.menu-note { margin: 4px 10px 6px; font-size: 12.5px; max-width: 230px; }
+.more { position: relative; display: inline-flex; }
+.source.derived { margin-left: 14px; border-left: 2px solid var(--border); border-top-left-radius: 0; border-bottom-left-radius: 0; }
 .menu button {
   display: flex; justify-content: space-between; gap: 16px; align-items: center; height: 32px; padding: 0 10px;
   border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; cursor: pointer; text-align: left;

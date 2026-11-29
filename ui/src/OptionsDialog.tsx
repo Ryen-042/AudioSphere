@@ -8,6 +8,7 @@ interface Props {
   /** The running job, if any (the GPU download shows its progress here). */
   job: JobState | null;
   onInstall(): void;
+  onRestart(): void;
   onCancelJob(): void;
   onClose(): void;
 }
@@ -15,7 +16,7 @@ interface Props {
 const gb = (mb: number) => `${(mb / 1000).toFixed(1)} GB`;
 
 /** The app's settings. For now: the optional GPU components. */
-export function OptionsDialog({ api, job, onInstall, onCancelJob, onClose }: Props) {
+export function OptionsDialog({ api, job, onInstall, onRestart, onCancelJob, onClose }: Props) {
   const [gpu, setGpu] = useState<GpuStatus | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const downloading = job?.kind === "download";
@@ -45,7 +46,11 @@ export function OptionsDialog({ api, job, onInstall, onCancelJob, onClose }: Pro
     <div className="scrim">
       <div className="dialog wide" role="dialog" aria-modal="true" aria-labelledby="options-title">
         <h2 id="options-title">Options</h2>
-        <h3>GPU acceleration (NVIDIA)</h3>
+        <h3>Faster isolation with your graphics card</h3>
+        <p className="muted">
+          Isolating a voice is much faster on an NVIDIA graphics card. It needs a one-time download; everything else
+          in AudioSphere works the same without it.
+        </p>
         {gpu === null ? (
           <p className="muted">Looking for a graphics card…</p>
         ) : (
@@ -54,6 +59,7 @@ export function OptionsDialog({ api, job, onInstall, onCancelJob, onClose }: Pro
             busy={job !== null}
             api={api}
             onInstall={onInstall}
+            onRestart={onRestart}
             onRefresh={refresh}
             act={act}
           />
@@ -76,11 +82,12 @@ interface SectionProps {
   busy: boolean;
   api: Api;
   onInstall(): void;
+  onRestart(): void;
   onRefresh(): void;
   act(work: () => Promise<unknown>): () => void;
 }
 
-function GpuSection({ gpu, busy, api, onInstall, onRefresh, act }: SectionProps) {
+function GpuSection({ gpu, busy, api, onInstall, onRestart, onRefresh, act }: SectionProps) {
   const present = gpu.files.filter((f) => f.present);
   const presentMb = present.reduce((sum, f) => sum + f.sizeMb, 0);
   const enoughSpace = gpu.freeMb >= gpu.neededMb;
@@ -100,21 +107,23 @@ function GpuSection({ gpu, busy, api, onInstall, onRefresh, act }: SectionProps)
 
   return (
     <>
-      <p>
-        {gpu.card
-          ? `${gpu.card} · driver ${gpu.driver} (CUDA ${gpu.cudaVersion ?? "unknown"})`
-          : "No NVIDIA graphics card was found."}
-      </p>
+      <p>{gpu.card ? <b>{gpu.card}</b> : "No NVIDIA graphics card was found."}</p>
+      {gpu.card && (
+        <p className="muted">
+          Driver {gpu.driver}
+          {gpu.cudaVersion ? ` · supports CUDA ${gpu.cudaVersion}` : " · the driver did not report its CUDA version"}
+        </p>
+      )}
       {gpu.reason && <p className="warn">{gpu.reason}</p>}
       <p>
         <b>{state}</b>
       </p>
       {gpu.needsRestart && (
         <div className="row">
-          <button type="button" className="btn primary" disabled={busy} onClick={() => void act(() => api.restart_app())()}>
+          <button type="button" className="btn primary" disabled={busy} onClick={onRestart}>
             Restart now to apply
           </button>
-          <span className="muted">Save your project first: unsaved edits are lost.</span>
+          <span className="muted">Unsaved edits are kept and offered back when it starts.</span>
         </div>
       )}
 
@@ -156,7 +165,8 @@ function GpuSection({ gpu, busy, api, onInstall, onRefresh, act }: SectionProps)
         </div>
       )}
 
-      <h3>Downloaded files</h3>
+      <details>
+      <summary>Downloaded files</summary>
       <ul className="gpu-files">
         {gpu.files.map((f) => (
           <li key={f.name}>
@@ -169,6 +179,7 @@ function GpuSection({ gpu, busy, api, onInstall, onRefresh, act }: SectionProps)
         They are kept in <code>{gpu.downloadsPath}</code>. To use them on another computer, copy these files into the
         same folder there (or put files you downloaded elsewhere in it) and press Install: nothing is downloaded again.
       </p>
+      </details>
       <div className="row">
         <button type="button" className="btn" onClick={() => void act(() => api.open_gpu_downloads())()}>
           Open the folder
