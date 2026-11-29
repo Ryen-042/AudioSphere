@@ -65,6 +65,7 @@ PREFS: dict[str, tuple[Any, Callable[[Any], bool]]] = {
     "exportSpeed": (1.0, _number(0.5, 3.0)),
     "exportLoudness": (None, _number(-30.0, -5.0, True)),  # LUFS; None = leave the level
     "exportMono": (False, _flag),
+    "exportDetails": (True, _flag),  # write the title, cover and so on into the file
     "exportBitrate": (None, _one_of(("64k", "96k", "128k", "192k", "256k", "320k"), True)),
     "exportPreset": ("custom", _one_of(("custom", "podcast", "voice", "streaming", "archive"))),
 }

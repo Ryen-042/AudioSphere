@@ -8,6 +8,8 @@ and the UI refers to audio files by source id.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import re
@@ -23,7 +25,7 @@ import webview
 from dataclasses import replace
 
 from audiosphere import gpu, prefs
-from audiosphere.engine import benchmark, custom, isolate, media, methods, presets, render, separate
+from audiosphere.engine import benchmark, custom, isolate, media, methods, presets, render, separate, tags
 from audiosphere.engine.jobs import Jobs
 from audiosphere.engine.media import Source
 from audiosphere.engine.preview import PreviewServer
@@ -57,6 +59,8 @@ _AUDIO_TYPES = (
     "All files (*.*)",
 )
 _PROJECT_TYPES = ("AudioSphere project (*.asproj)",)
+_IMAGE_TYPES = ("Pictures (*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif)", "All files (*.*)")
+_MAX_PICTURE_FILE = 30_000_000
 
 
 def _first(chosen: Any) -> str | None:
@@ -101,6 +105,10 @@ class Api:
         self._next_id = 1
         self._combined = 0  # numbers the "Combined n" files
         self._made = 0  # numbers the files isolation writes
+        # What an export writes into the file: text details and a JPEG cover (see ``tags``)
+        self._meta_fields = tags.empty_fields()
+        self._meta_cover: bytes | None = None
+        self._meta_from: str | None = None  # the file they were taken from
 
     def _attach(self, window: webview.Window) -> None:
         self._window = window
@@ -176,7 +184,9 @@ class Api:
         sources, errors = [], []
         for path in paths:
             try:
-                sources.append(self._info(self._register(path)))
+                source = self._register(path)
+                self._adopt_details(source)
+                sources.append(self._info(source))
             except (media.MediaError, OSError) as error:
                 errors.append(f"{Path(path).name}: {error}")
         return {"sources": sources, "errors": errors}
@@ -288,6 +298,107 @@ class Api:
             for child in [c for c, p in self._parent.items() if p == source_id]:
                 del self._parent[child]  # its group is gone: it stands alone
 
+    # ----- API: details (title, artist, cover, ...) ----------------------
+
+    @staticmethod
+    def _data_url(cover: bytes | None) -> str | None:
+        return None if cover is None else "data:image/jpeg;base64," + base64.b64encode(cover).decode("ascii")
+
+    def get_metadata(self) -> dict[str, Any]:
+        """The details the exported file gets: ``fields``, ``cover`` (a picture the UI can
+        show, or None) and ``from`` (the file they were taken from, if any)."""
+        with self._lock:
+            fields, cover, origin = dict(self._meta_fields), self._meta_cover, self._meta_from
+        return {"fields": fields, "cover": self._data_url(cover), "from": origin}
+
+    def set_metadata(self, fields: Any) -> dict[str, Any]:
+        clean = tags.clean_fields(fields)
+        with self._lock:
+            self._meta_fields = clean
+        return self.get_metadata()
+
+    def choose_cover(self) -> dict[str, Any]:
+        """Asks for a picture and makes it the cover (a small JPEG). Cancelling changes nothing."""
+        assert self._window is not None
+        chosen = _first(self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=_IMAGE_TYPES))
+        if chosen is not None:
+            try:
+                if os.path.getsize(chosen) > _MAX_PICTURE_FILE:
+                    raise ValueError("That picture is too large.")
+                data = Path(chosen).read_bytes()
+            except OSError as error:
+                raise ValueError(f"Could not read the picture: {error}") from error
+            cover = tags.normalize_cover(data)
+            with self._lock:
+                self._meta_cover = cover
+        return self.get_metadata()
+
+    def remove_cover(self) -> dict[str, Any]:
+        with self._lock:
+            self._meta_cover = None
+        return self.get_metadata()
+
+    def metadata_from(self, source_id: str) -> dict[str, Any]:
+        """Takes a library file's details (or, for a file made by Isolate, those of the file
+        it was made from) as the project's."""
+        fields, cover = self._tags_for(source_id)
+        if not tags.has_details(fields, cover):
+            raise ValueError("That file has no title, artist or cover to take.")
+        with self._lock:
+            self._meta_fields, self._meta_cover = fields, cover
+            self._meta_from = self._names.get(source_id)
+        return self.get_metadata()
+
+    def _tags_for(self, source_id: str) -> tuple[dict[str, str], bytes | None]:
+        """The details written in a library file; a file made by Isolate has none of its own
+        and uses those of the file it was made from."""
+        seen: set[str] = set()
+        current: str | None = source_id
+        while current is not None and current not in seen:
+            seen.add(current)
+            with self._lock:
+                source = self._sources.get(current)
+                parent = self._parent.get(current) or self._origin.get(current)
+            if source is not None and not self._info(source)["generated"]:
+                fields, cover = tags.read_tags(source.path), tags.read_cover(source.path)
+                if tags.has_details(fields, cover):
+                    return fields, cover
+            current = parent
+        return tags.empty_fields(), None
+
+    def _adopt_details(self, source: Source) -> None:
+        """A project with no details of its own takes those of the first file imported."""
+        with self._lock:
+            if tags.has_details(self._meta_fields, self._meta_cover):
+                return
+        if self._info(source)["generated"]:
+            return
+        fields, cover = tags.read_tags(source.path), tags.read_cover(source.path)
+        if tags.has_details(fields, cover):
+            with self._lock:
+                if not tags.has_details(self._meta_fields, self._meta_cover):
+                    self._meta_fields, self._meta_cover = fields, cover
+                    self._meta_from = self._names.get(source.id)
+
+    @staticmethod
+    def _parse_details(raw: Any) -> tuple[dict[str, str], bytes | None, str | None]:
+        """The details a project file holds (a damaged part is left out, not an error)."""
+        if not isinstance(raw, dict):
+            return tags.empty_fields(), None, None
+        try:
+            fields = tags.clean_fields(raw.get("fields") or {})
+        except ValueError:
+            fields = tags.empty_fields()
+        cover = None
+        if isinstance(raw.get("cover"), str):
+            try:
+                data = base64.b64decode(raw["cover"], validate=True)
+                cover = data if data[:2] == b"\xff\xd8" and len(data) <= tags.MAX_COVER_BYTES else None
+            except (binascii.Error, ValueError):
+                cover = None
+        origin = raw.get("from")
+        return fields, cover, origin[:200] if isinstance(origin, str) else None
+
     def set_group(self, source_id: str, parent_id: str | None) -> None:
         """Puts a library file under another one (a group) or, with ``None``, back
         on its own. Nothing is removed from the library."""
@@ -372,7 +483,7 @@ class Api:
         putting it on the timeline. Returns like ``export_audio``."""
         source = self._source(source_id)
         clips = [{"source": source_id, "start": 0.0, "end": source.info.duration}]
-        return self._export(clips, fmt, self._file_stem(source_id), speed, options)
+        return self._export(clips, fmt, self._file_stem(source_id), speed, options, source_id)
 
     def _file_stem(self, source_id: str) -> str:
         """A library name as a Windows file name: "clip.wav (voice)" -> "clip (voice)"."""
@@ -382,7 +493,8 @@ class Api:
         name = re.sub(r'[<>:"/\\|?*]', "_", name).strip(" .")
         return name or "audio"
 
-    def _export(self, clips: Any, fmt: str, filename: str, speed: float, options: Any = None) -> str | None:
+    def _export(self, clips: Any, fmt: str, filename: str, speed: float, options: Any = None,
+                source_id: str | None = None) -> str | None:
         assert self._window is not None
         if fmt not in render.FORMATS:
             raise ValueError(f"Unsupported format {fmt!r}.")
@@ -398,21 +510,32 @@ class Api:
             return None
         if not path.lower().endswith(f".{fmt}"):
             path += f".{fmt}"
-        return self._start_export(clips, fmt, path, speed, options)
+        return self._start_export(clips, fmt, path, speed, options, source_id)
 
     def _sources_snapshot(self) -> dict[str, Source]:
         with self._lock:
             return dict(self._sources)
 
+    def _export_details(self, options: Any, source_id: str | None) -> tuple[dict[str, str], bytes | None]:
+        """What to write into an exported file: nothing if the options say so; for the timeline
+        the project's details; for one library file its own (or its original's)."""
+        if isinstance(options, dict) and options.get("details", True) is False:
+            return {}, None
+        if source_id is not None:
+            return self._tags_for(source_id)
+        with self._lock:
+            return dict(self._meta_fields), self._meta_cover
+
     def _start_export(self, clips: Any, fmt: str, path: str, speed: float = 1.0,
-                      options: Any = None) -> str:
+                      options: Any = None, source_id: str | None = None) -> str:
         speed = render.check_speed(speed)
         loudness, mono, bitrate = render.check_options(options)
         sources = self._sources_snapshot()
         parsed = self._with_dry(parse_clips(clips, sources), self._origins())
+        fields, cover = self._export_details(options, source_id)
 
         def work(job):
-            render.render(parsed, sources, path, fmt, job, speed, loudness, mono, bitrate)
+            render.render(parsed, sources, path, fmt, job, speed, loudness, mono, bitrate, fields, cover)
             return {"path": path}
 
         return self._jobs.start("export", work)
@@ -441,17 +564,17 @@ class Api:
                 number += 1
                 name = f"{stem} ({number})"
             taken.add(name.lower())
-            plan.append((source, os.path.join(folder, f"{name}.{fmt}")))
+            plan.append((source, os.path.join(folder, f"{name}.{fmt}"), *self._export_details(options, source.id)))
         origins = self._origins()
 
         def work(job):
             failed = []
-            for index, (source, path) in enumerate(plan):
+            for index, (source, path, fields, cover) in enumerate(plan):
                 clips = self._with_dry(parse_clips(
                     [{"source": source.id, "start": 0.0, "end": source.info.duration}], {source.id: source}), origins)
                 try:
                     render.render(clips, {source.id: source}, path, fmt, _Slice(job, index, len(plan)),
-                                  speed, loudness, mono, bitrate)
+                                  speed, loudness, mono, bitrate, fields, cover)
                 except (media.MediaError, OSError, ValueError) as error:
                     failed.append({"name": self._names[source.id], "error": str(error)})
             return {"folder": folder, "done": len(plan) - len(failed), "failed": failed}
@@ -785,6 +908,7 @@ class Api:
             self._sources, self._names = {}, {}
             self._origin, self._offset, self._parent = {}, {}, {}
             self._next_id = 1
+            self._meta_fields, self._meta_cover, self._meta_from = tags.empty_fields(), None, None
         self._session, self._dirty = None, False
         return True
 
@@ -827,6 +951,11 @@ class Api:
                 "originOffset": self._offset.get(s.id, 0.0),
             } for s in sources.values()],
             "clips": clips,
+            "metadata": {
+                "fields": dict(self._meta_fields),
+                "cover": base64.b64encode(self._meta_cover).decode("ascii") if self._meta_cover else None,
+                "from": self._meta_from,
+            },
         }
 
     def _write_project(self, clips: Any, path: str) -> None:
@@ -964,12 +1093,14 @@ class Api:
         parents = {c: p for c, p in parents.items() if p in staged}
         clips = document.get("clips")
         parse_clips(clips, {i: s for i, (s, _) in staged.items()})
+        details = self._parse_details(document.get("metadata"))
 
         with self._lock:
             self._sources = {i: s for i, (s, _) in staged.items()}
             self._names = {i: n for i, (_, n) in staged.items()}
             self._origin = origins
             self._parent = parents
+            self._meta_fields, self._meta_cover, self._meta_from = details
             self._offset = {v: o for v, o in offsets.items() if v in origins}
             self._next_id = highest + 1
         loaded_project = {

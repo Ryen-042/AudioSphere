@@ -18,6 +18,7 @@ export const DEFAULT_EXPORT: ExportSettings = {
   loudness: null,
   mono: false,
   bitrate: null,
+  details: true,
 };
 
 export const isLossy = (format: Format): boolean => LOSSY.includes(format);
@@ -48,6 +49,7 @@ export const settingsFromPrefs = (p: Prefs): ExportSettings => ({
   loudness: p.exportLoudness,
   mono: p.exportMono,
   bitrate: p.exportBitrate,
+  details: p.exportDetails,
 });
 
 export const prefsFromSettings = (s: ExportSettings): Partial<Prefs> => ({
@@ -57,6 +59,7 @@ export const prefsFromSettings = (s: ExportSettings): Partial<Prefs> => ({
   exportLoudness: s.loudness,
   exportMono: s.mono,
   exportBitrate: s.bitrate,
+  exportDetails: s.details,
 });
 
 /** What the engine is told (a bitrate only means something for a lossy format). */
@@ -64,6 +67,7 @@ export const exportOptions = (s: ExportSettings): ExportOptions => ({
   loudness: s.loudness,
   mono: s.mono,
   bitrate: isLossy(s.format) ? s.bitrate : null,
+  details: s.details,
 });
 
 /** "−19.4 LUFS", or "silence" when there is nothing to measure. */

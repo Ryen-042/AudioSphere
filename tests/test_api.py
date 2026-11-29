@@ -803,7 +803,7 @@ def test_the_old_single_recovery_file_becomes_a_history_entry(api, imported):
 def test_preferences_have_defaults_and_refuse_bad_values(api):
     assert api.get_prefs() == {"autosave": True, "historyLimit": 20, "libraryWidth": 320,
                                "libraryHidden": False, "trackHeight": None, "exportFormat": "wav",
-                               "exportSpeed": 1.0, "exportLoudness": None, "exportMono": False,
+                               "exportSpeed": 1.0, "exportLoudness": None, "exportMono": False, "exportDetails": True,
                                "exportBitrate": None, "exportPreset": "custom"}
     assert api.set_prefs({"exportFormat": "mp3", "exportLoudness": -16, "exportBitrate": "64k"})["exportFormat"] == "mp3"
     for bad in ({"exportFormat": "aiff"}, {"exportLoudness": 5}, {"exportBitrate": "1k"}, {"exportSpeed": 9}, {"exportPreset": "x"}):
@@ -918,3 +918,108 @@ def test_compared_methods_name_their_results_by_method(api, imported):
 def test_every_method_has_a_short_name_for_comparing():
     from audiosphere.engine import methods
     assert [m.short for m in methods.METHODS.values()] == ["Voice Isolator", "RoFormer", "MDX-Net"]
+
+
+DETAILS = {"title": "Episode 12", "artist": "The Host", "album": "Season 2", "albumArtist": "", "year": "2026",
+           "track": "3", "genre": "Speech", "comment": ""}
+
+
+def tagged_file(make_source, tmp_path, name="tagged.mp3", **details):
+    """An mp3 with details and a cover, as a file on disk (to import)."""
+    from audiosphere.engine import tags
+    from audiosphere.engine.project import Clip
+    from audiosphere.engine.render import render
+    from tests.test_tags import picture
+    src = make_source(ramp(1.0))
+    path = str(tmp_path / name)
+    render([Clip(src.id, 0.0, 1.0)], {src.id: src}, path, "mp3", tags={**DETAILS, **details},
+           cover=tags.normalize_cover(picture(800, 600)))
+    return path
+
+
+def test_the_first_imported_file_gives_the_project_its_details(api, make_source, tmp_path):
+    assert api.get_metadata() == {"fields": {k: "" for k in DETAILS}, "cover": None, "from": None}
+    first = tagged_file(make_source, tmp_path, "first.mp3")
+    second = tagged_file(make_source, tmp_path, "second.mp3", title="Another", artist="Someone")
+    api._import_paths([first])
+    meta = api.get_metadata()
+    assert meta["fields"] == DETAILS and meta["from"] == "first.mp3"
+    assert meta["cover"].startswith("data:image/jpeg;base64,")
+    api._import_paths([second])  # the project already has details: not replaced
+    assert api.get_metadata()["fields"]["title"] == "Episode 12"
+    assert api.metadata_from(api._import_paths([second])["sources"][0]["id"])["fields"]["title"] == "Another"  # on request
+    with pytest.raises(ValueError, match="no title"):
+        api.metadata_from(api._import_paths([make_source(ramp(0.5), name="plain.wav").path])["sources"][0]["id"])
+
+
+def test_details_can_be_edited_and_the_cover_chosen_or_removed(api, make_source, tmp_path):
+    from tests.test_tags import picture
+    api.set_metadata({"title": "Mine", "artist": "Me"})
+    assert api.get_metadata()["fields"]["title"] == "Mine" and api.get_metadata()["fields"]["album"] == ""
+    for bad in ({"nope": "x"}, {"title": 5}, {"title": "x" * 501}):
+        with pytest.raises(ValueError):
+            api.set_metadata(bad)
+    image = tmp_path / "cover.png"
+    image.write_bytes(picture(1800, 1800, "png"))
+    api._attach(Dialogs(str(image)))
+    assert api.choose_cover()["cover"].startswith("data:image/jpeg;base64,")
+    api._attach(Dialogs(None))
+    assert api.choose_cover()["cover"] is not None  # cancelling keeps it
+    assert api.remove_cover()["cover"] is None
+    notapicture = tmp_path / "x.png"
+    notapicture.write_bytes(b"not a picture")
+    api._attach(Dialogs(str(notapicture)))
+    with pytest.raises(Exception, match="picture"):
+        api.choose_cover()
+
+
+def test_details_belong_to_the_project_and_travel_with_it(api, imported, make_source, tmp_path):
+    api._import_paths([tagged_file(make_source, tmp_path)])
+    path = str(tmp_path / "p.asproj")
+    api._write_project([full_clip(imported)], path)
+    again = Api(isolator=FakeIsolator())
+    again._read_project(path)
+    assert again.get_metadata() == api.get_metadata()  # fields, cover and origin
+    api.autosave([full_clip(imported)])  # the history entry carries them too
+    entry = Api(isolator=FakeIsolator())
+    entry.open_history(entry.history()[0]["id"])
+    assert entry.get_metadata()["fields"]["title"] == "Episode 12"
+    assert api.new_project() and api.get_metadata()["cover"] is None and api.get_metadata()["fields"]["title"] == ""
+    broken = json.loads((tmp_path / "p.asproj").read_text("utf-8"))
+    broken["metadata"] = {"fields": {"bogus": 1}, "cover": "!!not base64!!", "from": 5}
+    (tmp_path / "broken.asproj").write_text(json.dumps(broken), "utf-8")
+    Api(isolator=FakeIsolator())._read_project(str(tmp_path / "broken.asproj"))  # a damaged part is left out, not an error
+
+
+def test_export_writes_the_details_unless_told_not_to(api, imported, make_source, tmp_path):
+    from audiosphere.engine import tags
+    api._import_paths([tagged_file(make_source, tmp_path)])
+    out = str(tmp_path / "with.mp3")
+    api._attach(Dialogs(out))
+    assert wait(api, api.export_audio([full_clip(imported)], "mp3"))["status"] == "done"
+    assert tags.read_tags(out)["title"] == "Episode 12" and tags.read_cover(out) is not None
+    out2 = str(tmp_path / "without.mp3")
+    api._attach(Dialogs(out2))
+    assert wait(api, api.export_audio([full_clip(imported)], "mp3", 1.0, {"details": False}))["status"] == "done"
+    assert tags.read_tags(out2) == tags.empty_fields() and tags.read_cover(out2) is None
+    with pytest.raises(ValueError):
+        api.export_audio([full_clip(imported)], "mp3", 1.0, {"details": "yes"})
+
+
+def test_a_library_file_exports_with_its_own_details_and_a_voice_with_its_originals(api, make_source, tmp_path):
+    from audiosphere.engine import tags
+    tagged = api._import_paths([tagged_file(make_source, tmp_path, title="Original title")])["sources"][0]
+    plain = api._import_paths([make_source(ramp(1.0), name="plain.wav").path])["sources"][0]
+    voice = wait(api, api.isolate(tagged["id"]))["result"]["voice"]
+    folder = tmp_path / "out"
+    folder.mkdir()
+    api._attach(Dialogs(str(folder)))
+    state = wait(api, api.export_library([tagged["id"], plain["id"], voice["id"]], "mp3"))
+    assert state["status"] == "done" and state["result"]["failed"] == []
+    found = {p.stem: tags.read_tags(str(p))["title"] for p in folder.glob("*.mp3")}
+    assert found["tagged"] == "Original title" and found["plain"] == ""
+    assert found["tagged (voice)"] == "Original title"  # made from it: its details
+    single = str(tmp_path / "voice.mp3")
+    api._attach(Dialogs(single))
+    assert wait(api, api.export_source(voice["id"], "mp3"))["status"] == "done"
+    assert tags.read_tags(single)["title"] == "Original title" and tags.read_cover(single) is not None

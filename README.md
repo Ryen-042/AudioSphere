@@ -163,6 +163,18 @@ In the Isolate chooser, **Compare several methods** runs two or more methods on 
 The timeline is not changed: the results join the library, named by method (for example `talk (vocals · RoFormer)`),
 and the original and every result open side by side in the sync viewer, with a **hear** tick for each.
 
+## Details (title, artist, cover art)
+
+- **Taken from your file.** The first file you import gives the project its details: title, artist, album, album artist,
+  year, track, genre, comment and the cover picture. Other files do not replace them; the Details dialog can take another
+  library file's instead.
+- **Edit and write.** Export… has **Edit details…** (the text, a cover picture you choose, remove cover) and a switch for
+  writing them into the file. They are saved with the project and its history entry. Exporting every library file writes
+  each file's own details (a file made by Isolate gets those of the file it was made from).
+- **Formats.** MP3 (ID3v2.3), M4A and FLAC carry text and cover; Ogg carries text and the cover as a picture comment; WAV
+  keeps the text but has no place for a cover or the album artist. A cover is always stored as a JPEG of at most 1000 px, so
+  project files stay small. `audiosphere/engine/tags.py` reads and builds all of this; an unreadable tag is left empty.
+
 ## Package
 
 ```powershell

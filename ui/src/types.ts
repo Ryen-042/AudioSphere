@@ -48,6 +48,29 @@ export interface ExportSettings {
   mono: boolean;
   /** A lossy format's bitrate ("128k"), or null for its usual quality. */
   bitrate: string | null;
+  /** Write the details (title, artist, cover...) into the file. */
+  details: boolean;
+}
+
+/** The details of the project that an export writes. */
+export const META_FIELDS = [
+  { key: "title", label: "Title" },
+  { key: "artist", label: "Artist" },
+  { key: "album", label: "Album" },
+  { key: "albumArtist", label: "Album artist" },
+  { key: "year", label: "Year" },
+  { key: "track", label: "Track" },
+  { key: "genre", label: "Genre" },
+  { key: "comment", label: "Comment" },
+] as const;
+export type MetaKey = (typeof META_FIELDS)[number]["key"];
+
+export interface Metadata {
+  fields: Record<MetaKey, string>;
+  /** A picture the page can show (a data URL), or null. */
+  cover: string | null;
+  /** The library file the details were taken from. */
+  from: string | null;
 }
 
 /** What the engine is told besides the format and speed. */
@@ -55,6 +78,8 @@ export interface ExportOptions {
   loudness: number | null;
   mono: boolean;
   bitrate: string | null;
+  /** Write the title, artist, cover and so on into the file. */
+  details: boolean;
 }
 
 export interface ExportPreset {

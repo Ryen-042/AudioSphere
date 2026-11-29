@@ -16,11 +16,13 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
 
+from audiosphere.engine import tags as tagging
 from audiosphere.engine.jobs import Job
 from audiosphere.engine.media import NO_WINDOW, MediaError, Source, tool
 from audiosphere.engine.project import Clip
@@ -53,17 +55,18 @@ _LOSSY = {"mp3": "libmp3lame", "m4a": "aac", "ogg": "libvorbis"}
 
 def check_options(raw: object) -> tuple[float | None, bool, str | None]:
     """Checks the export options the UI sends: ``{"loudness": LUFS or None, "mono":
-    bool, "bitrate": "128k" or None}``. Returns (loudness, mono, bitrate)."""
+    bool, "bitrate": "128k" or None, "details": bool}`` (``details``, whether to write the title,
+    cover and so on, is read by the caller). Returns (loudness, mono, bitrate)."""
     if raw is None:
         return None, False, None
-    if not isinstance(raw, dict) or not set(raw) <= {"loudness", "mono", "bitrate"}:
+    if not isinstance(raw, dict) or not set(raw) <= {"loudness", "mono", "bitrate", "details"}:
         raise ValueError("The export options are malformed.")
     loudness, mono, bitrate = raw.get("loudness"), raw.get("mono", False), raw.get("bitrate")
     if loudness is not None and (isinstance(loudness, bool) or not isinstance(loudness, (int, float))
                                  or not LOUDNESS_RANGE[0] <= loudness <= LOUDNESS_RANGE[1]):
         raise ValueError(f"The loudness must be between {LOUDNESS_RANGE[0]:g} and {LOUDNESS_RANGE[1]:g} LUFS.")
-    if not isinstance(mono, bool):
-        raise ValueError("Mono must be on or off.")
+    if not isinstance(mono, bool) or not isinstance(raw.get("details", True), bool):
+        raise ValueError("Mono and details must be on or off.")
     if bitrate is not None and bitrate not in BITRATES:
         raise ValueError(f"The bitrate must be one of {', '.join(BITRATES)}.")
     return (None if loudness is None else float(loudness)), mono, bitrate
@@ -215,11 +218,14 @@ def _loudnorm(target: float, stats: dict[str, float]) -> str | None:
 def render(clips: list[Clip], sources: Mapping[str, Source], out_path: str,
            fmt: str, job: Job | None = None, speed: float = 1.0,
            loudness: float | None = None, mono: bool = False,
-           bitrate: str | None = None) -> str:
+           bitrate: str | None = None, tags: Mapping[str, str] | None = None,
+           cover: bytes | None = None) -> str:
     """Writes the clips, in order, to ``out_path`` and returns that path. The
     result plays ``speed`` times faster (same pitch) and is that much shorter.
     With ``loudness`` (LUFS) the level is measured first and then set to that
-    value; ``mono`` mixes both channels into one; ``bitrate`` fixes a lossy format's."""
+    value; ``mono`` mixes both channels into one; ``bitrate`` fixes a lossy format's.
+    ``tags`` (see ``tags.FIELDS``) and a JPEG ``cover`` are written into the file where the
+    format has a place for them (WAV keeps the text but no picture)."""
     if fmt not in FORMATS:
         raise ValueError(f"Unsupported format {fmt!r}.")
     speed = check_speed(speed)
@@ -230,13 +236,23 @@ def render(clips: list[Clip], sources: Mapping[str, Source], out_path: str,
     if loudness is not None:  # two passes: measure, then encode at the right level
         stats = _measure(clips, sources, rate, channels, speed, mono, job, 0.0, 0.45)
         norm, low = _loudnorm(loudness, stats), 0.5
-    command = [tool("ffmpeg"), "-v", "error", "-nostdin", "-y", *_input_args(rate, channels),
-               *_filter_args(speed, channels, mono, rate, norm), *codec_args(fmt, bitrate),
-               "-f", muxer, partial]
+    picture = tempfile.TemporaryDirectory(prefix="audiosphere-cover-") if (
+        cover is not None and fmt in tagging.ATTACHED_COVER) else None
     try:
+        cover_input: list[str] = []
+        if picture is not None:  # the cover is the encoder's second input
+            cover_path = os.path.join(picture.name, "cover.jpg")
+            with open(cover_path, "wb") as handle:
+                handle.write(cover or b"")
+            cover_input = ["-i", cover_path, *tagging.cover_map_args(fmt)]
+        command = [tool("ffmpeg"), "-v", "error", "-nostdin", "-y", *_input_args(rate, channels), *cover_input,
+                   *_filter_args(speed, channels, mono, rate, norm), *codec_args(fmt, bitrate),
+                   *tagging.metadata_args(fmt, tags or {}, cover), "-f", muxer, partial]
         _pump(command, clips, sources, rate, channels, job, "Exporting", low, 1.0)
         os.replace(partial, out_path)
     finally:
+        if picture is not None:
+            picture.cleanup()
         if os.path.exists(partial):
             os.unlink(partial)
     return out_path

@@ -10,7 +10,7 @@ import {
 import { formatSpeed, SPEEDS } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import { FORMATS } from "./types.ts";
-import type { ExportPreset, ExportSettings, Format, LoudnessReading } from "./types.ts";
+import type { ExportPreset, ExportSettings, Format, LoudnessReading, Metadata } from "./types.ts";
 
 export type ExportScope = "timeline" | "library";
 
@@ -27,6 +27,11 @@ interface Props {
   reading: LoudnessReading | null;
   measuring: boolean;
   onMeasure(): void;
+  /** The details (title, cover...) the timeline's export writes, and a way to change them. */
+  metadata: Metadata;
+  onDetails(): void;
+  /** Another dialog is open on top: Escape belongs to it. */
+  covered: boolean;
   onExport(scope: ExportScope): void;
   onClose(): void;
 }
@@ -43,10 +48,10 @@ export function ExportDialog(p: Props) {
   const preset = p.presets.find((x) => x.id === settings.preset);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && p.onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !p.covered && p.onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [p.onClose]);
+  }, [p.onClose, p.covered]);
 
   const canExport = scope === "timeline" ? p.hasClips : p.libraryCount > 0;
   return (
@@ -159,11 +164,31 @@ export function ExportDialog(p: Props) {
           )}
         </div>
 
-        <label className="check">
+        <label className="check block">
           <input type="checkbox" checked={settings.mono} onChange={(e) => p.onChange(edited(settings, { mono: e.target.checked }))} /> Mix both
           channels into one (mono)
         </label>
         {preset && <p className="muted">{preset.description}</p>}
+
+        <label className="check block">
+          <input type="checkbox" checked={settings.details} onChange={(e) => p.onChange({ ...settings, details: e.target.checked })} /> Write the
+          title, artist and cover into the file
+        </label>
+        {settings.details && (
+          <p className="muted">
+            {scope === "library"
+              ? "Each file gets its own details (a file made by Isolate gets those of the file it was made from)."
+              : [p.metadata.fields.title && `Title: ${p.metadata.fields.title}`, p.metadata.fields.artist && `Artist: ${p.metadata.fields.artist}`, p.metadata.cover && "with a cover"]
+                  .filter(Boolean)
+                  .join(" · ") || "No details yet."}{" "}
+            {scope === "timeline" && (
+              <button type="button" className="btn small" onClick={p.onDetails}>
+                Edit details…
+              </button>
+            )}
+            {settings.format === "wav" && p.metadata.cover && scope === "timeline" && " WAV has no place for the cover."}
+          </p>
+        )}
 
         {scope === "timeline" && (
           <div className="loudness-line">

@@ -6,6 +6,7 @@ import { estimateBytes, formatBytes, formatDuration, formatOfName, stepSpeed } f
 import { Icon } from "./icons.tsx";
 import { TasksBar } from "./TasksBar.tsx";
 import { taskBlocker, useTasks } from "./tasks.ts";
+import { DetailsDialog } from "./DetailsDialog.tsx";
 import { ExportDialog, type ExportScope } from "./ExportDialog.tsx";
 import { DEFAULT_EXPORT, LOSSY, exportOptions, prefsFromSettings, settingsFromPrefs } from "./exportSettings.ts";
 import { Library } from "./Library.tsx";
@@ -41,6 +42,7 @@ import type {
   ExportPreset,
   ExportSettings,
   LoudnessReading,
+  Metadata,
   PreviewMode,
   Source,
 } from "./types.ts";
@@ -49,6 +51,12 @@ interface Notice {
   kind: "error" | "info";
   text: string;
 }
+
+const NO_METADATA: Metadata = {
+  fields: { title: "", artist: "", album: "", albumArtist: "", year: "", track: "", genre: "", comment: "" },
+  cover: null,
+  from: null,
+};
 
 const toDto = (clips: Clip[]): ClipDto[] =>
   clips.map(({ source, start, end, gainDb, wet, fadeIn, fadeOut }) => ({
@@ -86,7 +94,7 @@ export function App() {
   const [loadToken, setLoadToken] = useState<{ n: number; saved: boolean }>({ n: 0, saved: true });
   const [prefs, setPrefs] = useState<Prefs>({
     autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null,
-    exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null,
+    exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null, exportDetails: true,
   });
   // sizes while a divider is being dragged (saved when it is let go)
   const [liveWidth, setLiveWidth] = useState<number | null>(null);
@@ -95,6 +103,9 @@ export function App() {
   const [exportSettings, setExportSettings] = useState<ExportSettings>(DEFAULT_EXPORT);
   const formatChosen = useRef(false); // once the user picks one, imports stop choosing for them
   const [exportOpen, setExportOpen] = useState(false);
+  const [metadata, setMetadata] = useState<Metadata>(NO_METADATA);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [metaDirty, setMetaDirty] = useState(false); // the details were edited since the project was saved or opened
   const [exportPresets, setExportPresets] = useState<ExportPreset[]>([]);
   const [reading, setReading] = useState<{ clips: Clip[]; value: LoudnessReading } | null>(null);
   const [pxPerSec, setPxPerSec] = useState(40);
@@ -257,6 +268,7 @@ export function App() {
         setPrefs(p);
         setExportSettings(settingsFromPrefs(p));
       }).catch(() => {});
+      a.get_metadata().then((m) => alive && setMetadata(m)).catch(() => {});
       a.export_presets().then((list) => alive && setExportPresets(list)).catch(() => {});
       a.hardware().then((h) => alive && setHardware(h)).catch(() => {});
       a.isolation_methods().then((m) => alive && setMethods(m)).catch(() => {});
@@ -307,6 +319,7 @@ export function App() {
     const wasEmpty = clipsOf(stateRef.current).length === 0;
     if (result.sources.length > 0) {
       dispatch({ type: "sourcesAdded", sources: result.sources });
+      void api?.get_metadata().then(setMetadata).catch(() => {}); // the first file's title and cover are taken over
       // Export in the format the audio came in (a compressed MP3 exported as WAV
       // is several times bigger), unless the user has picked one.
       const natural = formatOfName(result.sources[0]!.name);
@@ -642,6 +655,7 @@ export function App() {
       const path = await api.save_project(toDto(clips));
       if (path) {
         setSavedClips(clips);
+        setMetaDirty(false);
         notify("info", `Project saved to ${path}`);
       }
     });
@@ -673,10 +687,14 @@ export function App() {
 
   // A project that was just opened is what is saved (a restored copy is not).
   useEffect(() => {
-    if (loadToken.n > 0) setSavedClips(loadToken.saved ? clipsOf(stateRef.current) : []);
-  }, [loadToken]);
+    if (loadToken.n > 0) {
+      setSavedClips(loadToken.saved ? clipsOf(stateRef.current) : []);
+      setMetaDirty(false);
+      void api?.get_metadata().then(setMetadata).catch(() => {}); // a project brings its own details
+    }
+  }, [loadToken, api]);
 
-  const dirty = clips.length > 0 && clips !== savedClips;
+  const dirty = clips.length > 0 && (clips !== savedClips || metaDirty);
   // A moment after the last edit the project's entry in the history is updated.
   const autosaveTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
@@ -685,7 +703,7 @@ export function App() {
     if (!dirty || !prefs.autosave) return;
     autosaveTimer.current = window.setTimeout(() => void api.autosave(toDto(clips)).catch(() => {}), 1000);
     return () => window.clearTimeout(autosaveTimer.current);
-  }, [api, dirty, clips, prefs.autosave]);
+  }, [api, dirty, clips, prefs.autosave, metadata]);
   /** Writes pending edits now: before another project is opened, so they go to the right entry. */
   const flushAutosave = async () => {
     window.clearTimeout(autosaveTimer.current);
@@ -761,6 +779,14 @@ export function App() {
       });
     });
   };
+
+  /** Runs a change of the details and shows the result; the project then has unsaved changes. */
+  const changeDetails = (change: (api: Api) => Promise<Metadata>) =>
+    attempt(async () => {
+      if (!api) return;
+      setMetadata(await change(api));
+      setMetaDirty(true);
+    });
 
   const measureLoudness = () =>
     attempt(async () => {
@@ -1172,8 +1198,22 @@ export function App() {
           reading={reading && reading.clips === clips ? reading.value : null}
           measuring={tasks.some((t) => t.kind === "measure")}
           onMeasure={measureLoudness}
+          metadata={metadata}
+          onDetails={() => setDetailsOpen(true)}
+          covered={detailsOpen}
           onExport={startExport}
           onClose={() => setExportOpen(false)}
+        />
+      )}
+      {detailsOpen && (
+        <DetailsDialog
+          metadata={metadata}
+          sources={sourceList}
+          onSave={(fields) => changeDetails((a) => a.set_metadata(fields))}
+          onChooseCover={() => changeDetails((a) => a.choose_cover())}
+          onRemoveCover={() => changeDetails((a) => a.remove_cover())}
+          onTakeFrom={(id) => changeDetails((a) => a.metadata_from(id))}
+          onClose={() => setDetailsOpen(false)}
         />
       )}
       {recovery && <RecoveryDialog entry={recovery} onRestore={restoreRecovery} onDismiss={() => setRecovery(null)} />}

@@ -572,7 +572,8 @@ test("export settings: a preset fills in the choices, a change by hand makes the
   const s = withPreset({ ...DEFAULT_EXPORT, speed: 1.5 }, voice);
   assert.deepEqual([s.preset, s.format, s.loudness, s.mono, s.bitrate, s.speed], ["voice", "mp3", -16, true, "64k", 1.5]); // speed is kept
   assert.equal(edited(s, { mono: false }).preset, "custom");
-  assert.deepEqual(exportOptions(s), { loudness: -16, mono: true, bitrate: "64k" });
+  assert.deepEqual(exportOptions(s), { loudness: -16, mono: true, bitrate: "64k", details: true });
+  assert.equal(exportOptions({ ...s, details: false }).details, false);
   assert.equal(exportOptions({ ...s, format: "flac" }).bitrate, null); // a lossless format has none
   const prefs = { ...prefsFromSettings(s), autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null };
   assert.deepEqual(settingsFromPrefs(prefs as Parameters<typeof settingsFromPrefs>[0]), s); // what is saved is what comes back

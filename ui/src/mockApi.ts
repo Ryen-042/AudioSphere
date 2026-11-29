@@ -1,6 +1,6 @@
 /** Dev-only stand-in for the engine, so the UI can be run in a plain browser. */
 import type { Api, Prefs } from "./api.ts";
-import type { ClipDto, GpuStatus, Hardware, IsolationMethod, JobState, Source } from "./types.ts";
+import type { ClipDto, Metadata, GpuStatus, Hardware, IsolationMethod, JobState, Source } from "./types.ts";
 
 let nextSource = 1;
 const sources = new Map<string, Source>();
@@ -45,7 +45,12 @@ const gpuState = (): GpuStatus => ({
 });
 const prefs: Prefs = {
   autosave: true, historyLimit: 20, libraryWidth: 320, libraryHidden: false, trackHeight: null,
-  exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null,
+  exportPreset: "custom", exportFormat: "wav", exportSpeed: 1, exportLoudness: null, exportMono: false, exportBitrate: null, exportDetails: true,
+};
+const details: Metadata = {
+  fields: { title: "Episode 12", artist: "The Host", album: "Season 2", albumArtist: "", year: "2026", track: "3", genre: "Speech", comment: "" },
+  cover: null,
+  from: "interview.wav",
 };
 const shortOf = (method: string): string => ({ "clean-voice": "Voice Isolator", "separate-best": "RoFormer", "separate-fast": "MDX-Net" })[method] ?? method;
 /** The two output names; compared methods carry their short name. */
@@ -84,6 +89,10 @@ const startsAt = (kind: string, seconds: number): number => {
   modelFree = start + seconds * 1000;
   return start;
 };
+
+/** A small red square as a stand-in for a chosen cover. */
+const coverPicture =
+  "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="#c0392b"/><text x="100" y="112" font-size="28" text-anchor="middle" fill="white">cover</text></svg>');
 
 const delay = <T,>(value: T, ms = 60) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
 
@@ -144,6 +153,23 @@ export const mockApi: Api = {
     return delay(undefined);
   },
 
+  get_metadata: () => delay({ ...details, fields: { ...details.fields } }),
+  set_metadata(fields) {
+    details.fields = { ...fields };
+    return delay({ ...details, fields: { ...details.fields } });
+  },
+  choose_cover() {
+    details.cover = coverPicture;
+    return delay({ ...details, fields: { ...details.fields } });
+  },
+  remove_cover() {
+    details.cover = null;
+    return delay({ ...details, fields: { ...details.fields } });
+  },
+  metadata_from(sourceId) {
+    details.from = sources.get(sourceId)?.name ?? null;
+    return delay({ ...details, fields: { ...details.fields } });
+  },
   export_presets: () => delay([
     { id: "podcast", name: "Podcast", description: "MP3 at -16 LUFS: the usual level for podcasts.", format: "mp3" as const, loudness: -16, mono: false, bitrate: null },
     { id: "voice", name: "Voice, small file", description: "Mono MP3 at 64 kbps and -16 LUFS: speech in a small file.", format: "mp3" as const, loudness: -16, mono: true, bitrate: "64k" },

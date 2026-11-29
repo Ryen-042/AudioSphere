@@ -1,5 +1,5 @@
 /** Typed access to the Python engine exposed by pywebview (`window.pywebview.api`). */
-import type { ClipDto, ExportOptions, ExportPreset, Format, GpuStatus, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
+import type { ClipDto, ExportOptions, ExportPreset, Format, GpuStatus, MetaKey, Metadata, Hardware, IsolationMethod, JobState, OpenResult, PreviewMode, Source } from "./types.ts";
 
 /** A project in the history: the first imported file's name, when it was last edited (seconds since 1970),
  * whether it has edits that are not in its saved file, and that file's name if it was saved. */
@@ -26,6 +26,7 @@ export interface Prefs {
   exportSpeed: number;
   exportLoudness: number | null;
   exportMono: boolean;
+  exportDetails: boolean;
   exportBitrate: string | null;
 }
 
@@ -41,6 +42,14 @@ export interface Api {
   cancel_job(jobId: string): Promise<void>;
   /** Resolves to a job id, or null if the user dismissed the save dialog. */
   export_presets(): Promise<ExportPreset[]>;
+  /** The details an export writes into the file (title, artist, cover...). The first imported file's are taken over. */
+  get_metadata(): Promise<Metadata>;
+  set_metadata(fields: Record<MetaKey, string>): Promise<Metadata>;
+  /** Asks for a picture and makes it the cover. */
+  choose_cover(): Promise<Metadata>;
+  remove_cover(): Promise<Metadata>;
+  /** Takes a library file's details (a file made by Isolate: its original's). */
+  metadata_from(sourceId: string): Promise<Metadata>;
   export_audio(clips: ClipDto[], format: Format, speed: number, options?: ExportOptions): Promise<string | null>;
   /** Exports one whole file without putting it on the timeline; like export_audio. */
   export_source(sourceId: string, format: Format, speed: number, options?: ExportOptions): Promise<string | null>;
