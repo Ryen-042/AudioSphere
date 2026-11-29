@@ -9,6 +9,7 @@ import {
   runOf,
   splitAtTimes,
   splitRange,
+  setFades,
   setGain,
   setWet,
   splitAt,
@@ -45,6 +46,8 @@ export type Action =
   | { type: "move"; id: string; toIndex: number }
   | { type: "nudge"; delta: -1 | 1 }
   | { type: "gain"; db: number }
+  | { type: "fade"; edge: "in" | "out"; seconds: number }
+  | { type: "fadeClip"; id: string; edge: "in" | "out"; seconds: number }
   | { type: "wet"; wet: number }
   | { type: "trim"; id: string; edge: TrimEdge; value: number }
   | { type: "select"; id: string; toggle: boolean }
@@ -156,7 +159,7 @@ export function materializeRange(state: State): State {
   return { ...settle(state, history), nextClip: ids.used(), selected: inside };
 }
 
-const ACTS_ON_SELECTION = new Set<Action["type"]>(["delete", "gain", "wet", "mergePieces"]);
+const ACTS_ON_SELECTION = new Set<Action["type"]>(["delete", "gain", "fade", "wet", "mergePieces"]);
 
 /** The clips the clipboard commands work on: the highlighted range, else the selection (timeline order). */
 export function targetClips(state: State): Clip[] {
@@ -273,6 +276,17 @@ function step(state: State, action: Action): State {
     case "gain": {
       if (state.selected.length === 0) return state;
       return settle(state, commit(state.history, setGain(clips, state.selected, action.db)));
+    }
+
+    case "fade": {
+      if (state.selected.length === 0) return state;
+      const next = setFades(clips, state.selected, action.edge, action.seconds);
+      return next === clips ? state : settle(state, commit(state.history, next));
+    }
+
+    case "fadeClip": {
+      const next = setFades(clips, [action.id], action.edge, action.seconds);
+      return next === clips ? state : settle(state, commit(state.history, next));
     }
 
     case "wet": {

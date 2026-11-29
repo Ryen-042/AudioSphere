@@ -31,6 +31,11 @@ interface Props {
   canMix: boolean;
   /** Voice share shared by the selected voice clips, as a percentage, or null. */
   mixPercent: number | null;
+  /** Fades shared by every selected clip in seconds (null if they differ), and whether there is anything to fade. */
+  canFade: boolean;
+  fadeIn: number | null;
+  fadeOut: number | null;
+  onFade(edge: "in" | "out", seconds: number): void;
   /** Tasks are running: opening or replacing a project waits for them. */
   locked: boolean;
   hasClips: boolean;
@@ -99,6 +104,35 @@ function IconButton(props: {
       <Icon name={props.icon} />
       {props.text && <span>{props.text}</span>}
     </button>
+  );
+}
+
+/** A number of seconds for the selected clips: edited in place, applied on Enter or when the box is left. */
+function SecondsField(p: { label: string; value: number | null; enabled: boolean; ariaLabel: string; onCommit(seconds: number): void }) {
+  const [draft, setDraft] = useState("");
+  useEffect(() => setDraft(p.value === null ? "" : String(p.value)), [p.value]);
+  const commit = () => {
+    const seconds = Number.parseFloat(draft);
+    if (Number.isFinite(seconds) && seconds !== p.value) p.onCommit(Math.max(seconds, 0));
+    else setDraft(p.value === null ? "" : String(p.value));
+  };
+  return (
+    <label className="gain">
+      <span>{p.label}</span>
+      <input
+        type="number"
+        step={0.1}
+        min={0}
+        value={draft}
+        placeholder={p.enabled ? "mixed" : "–"}
+        disabled={!p.enabled}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+        aria-label={p.ariaLabel}
+      />
+      <span className="muted">s</span>
+    </label>
   );
 }
 
@@ -464,6 +498,10 @@ export function Toolbar(p: Props) {
             ))}
           </select>
         </label>
+      </div>
+      <div className="group fades" title="Fade the start and the end of the selected clips (or drag the dots at the top of a clip)">
+        <SecondsField label="Fade in" value={p.fadeIn} enabled={p.canFade} ariaLabel="Fade in of the selected clips, in seconds" onCommit={(s) => p.onFade("in", s)} />
+        <SecondsField label="out" value={p.fadeOut} enabled={p.canFade} ariaLabel="Fade out of the selected clips, in seconds" onCommit={(s) => p.onFade("out", s)} />
       </div>
       <div className="time" aria-label="Playhead position">
         {formatTime(p.playhead)}

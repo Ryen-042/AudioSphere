@@ -19,6 +19,8 @@ import {
   trimClip,
 } from "./edit.ts";
 import { parseTimestamps, estimateBytes, formatBytes, formatDuration, formatEta, formatOfName, formatTime, plainDuration, stepSpeed, tickInterval, tickLabel } from "./format.ts";
+import { continues, fitFades, setFades } from "./edit.ts";
+import { applyPlan } from "./silence.ts";
 import { LAYER_COLORS, defaultOffset, layerAxis, nextLayerColor } from "./waveform.ts";
 import { canRedo, canUndo, commit, createHistory, MAX_UNDO, redo, undo } from "./history.ts";
 import { canGroup, initialState, materializeRange, reducer, clipsOf, removeBlocker, targetClips } from "./state.ts";
@@ -529,4 +531,37 @@ test("files can be grouped and ungrouped, never under their own members, and a r
   s = run(s, { type: "setGroup", id: "s2", parent: "s1" }, { type: "removeSource", id: "s1" });
   assert.equal(s.sources.s2!.madeFrom, null); // its group is gone
   assert.equal(s.sources.s3!.madeFrom, "s2"); // the rest of the tree is kept
+});
+
+test("fades stay with the right edge when a clip is split, trimmed, merged or cut by silence trimming", () => {
+  const faded: Clip = { ...clip("a", 0, 10), fadeIn: 2, fadeOut: 3 };
+  const split = splitAt([faded], 4, ids())!.clips;
+  assert.deepEqual(split.map((c) => [c.fadeIn ?? 0, c.fadeOut ?? 0]), [[2, 0], [0, 3]]);
+  assert.equal(continues(split[0]!, split[1]!), true); // no fade at the seam: still one stretch
+  assert.deepEqual(mergeRun(split, [0, 1])!.map((c) => [c.start, c.end, c.fadeIn ?? 0, c.fadeOut ?? 0]), [[0, 10, 2, 3]]);
+  const seam = [{ ...split[0]!, fadeOut: 0.5 }, { ...split[1]! }];
+  assert.equal(continues(seam[0]!, seam[1]!), false); // a fade at the seam makes it a real join
+  // trimming shortens fades that no longer fit (the fade out first)
+  const trimmed = trimClip([faded], "a", "end", 4, 10)[0]!;
+  assert.deepEqual([trimmed.fadeIn, trimmed.fadeOut], [2, 2]);
+  // silence trimming: the first piece keeps the fade in, the last the fade out
+  const pieces = applyPlan([faded], { a: [{ start: 0, end: 3 }, { start: 4, end: 6 }, { start: 7, end: 10 }] }, ids());
+  assert.deepEqual(pieces.map((c) => [c.fadeIn ?? 0, c.fadeOut ?? 0]), [[2, 0], [0, 0], [0, 3]]);
+});
+
+test("setting a fade is clamped, makes room by shortening the other fade, and reports no change as the same list", () => {
+  const list = [{ ...clip("a", 0, 10), fadeIn: 2, fadeOut: 3 }, clip("b", 10, 12)];
+  const longer = setFades(list, ["a"], "in", 9);
+  assert.deepEqual([longer[0]!.fadeIn, longer[0]!.fadeOut], [9, 1]); // the fade out gave way
+  assert.deepEqual([setFades(list, ["a"], "out", 99)[0]!.fadeIn, setFades(list, ["a"], "out", 99)[0]!.fadeOut], [0, 10]);
+  assert.equal(setFades(list, ["a"], "in", -5)[0]!.fadeIn, 0);
+  assert.equal(setFades(list, ["a"], "in", 2), list); // unchanged: the same list
+  assert.equal(fitFades(list[1]!), list[1]); // nothing to fit
+  let s = run(initialState, { type: "sourcesAdded", sources: [src("s1", 10)] }, { type: "insert", sourceId: "s1" });
+  const id = clipsOf(s)[0]!.id;
+  s = run(s, { type: "select", id, toggle: false }, { type: "fade", edge: "in", seconds: 1.5 });
+  assert.equal(clipsOf(s)[0]!.fadeIn, 1.5);
+  assert.equal(run(s, { type: "fade", edge: "in", seconds: 1.5 }).history, s.history); // no new undo step
+  assert.equal(clipsOf(run(s, { type: "undo" }))[0]!.fadeIn, undefined);
+  assert.equal(clipsOf(run(s, { type: "fadeClip", id, edge: "out", seconds: 2 }))[0]!.fadeOut, 2);
 });

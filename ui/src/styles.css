@@ -230,6 +230,11 @@ input[type="number"]:disabled, select:disabled { opacity: 0.5; }
 .task-row .task-label { flex: 0 1 230px; }
 .task-row .progress { flex: 1; }
 .task-row .task-wait { flex: 1; }
+.fade-handle {
+  position: absolute; top: 4px; z-index: 5; width: 12px; height: 12px; margin-left: -6px; padding: 0; border: 1px solid rgba(0, 0, 0, 0.45);
+  border-radius: 50%; background: var(--playhead); opacity: 0.55; cursor: ew-resize; touch-action: none;
+}
+.fade-handle:hover, .fade-handle:focus-visible, .fade-handle.selected { opacity: 1; }
 .clip.processing { background-image: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.12) 0 8px, transparent 8px 16px); }
 .progress { flex: 1; height: 8px; min-width: 80px; border-radius: 99px; background: var(--raised); overflow: hidden; }
 .progress-fill { height: 100%; background: var(--accent); transition: width 0.35s ease; }

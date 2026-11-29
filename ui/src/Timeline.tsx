@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent, KeyboardEvent, MouseEvent, PointerEvent } from "react";
-import { clipDuration, clipStarts, nearestBoundary, timelineDuration, trimClip } from "./edit.ts";
+import { clipDuration, clipStarts, nearestBoundary, setFades, timelineDuration, trimClip } from "./edit.ts";
 import type { TrimEdge } from "./edit.ts";
 import { formatTime, tickInterval, tickLabel } from "./format.ts";
 import { peakRange } from "./waveform.ts";
@@ -39,6 +39,8 @@ interface Props {
   /** Clips a running or waiting task will replace when it finishes. */
   processing?: ReadonlySet<string>;
   onTrim(id: string, edge: TrimEdge, value: number): void;
+  /** One of a clip's fades was dragged (or nudged) to `seconds`. */
+  onFade(id: string, edge: "in" | "out", seconds: number): void;
 }
 
 export function Timeline(p: Props) {
@@ -60,11 +62,14 @@ export function Timeline(p: Props) {
   // An edge being dragged: shown live, committed (one undo step) on release.
   const [trim, setTrim] = useState<{ id: string; edge: TrimEdge; value: number } | null>(null);
   const trimDrag = useRef<{ id: string; edge: TrimEdge; x: number; origin: number; value: number } | null>(null);
+  const [fade, setFade] = useState<{ id: string; edge: "in" | "out"; seconds: number } | null>(null);
+  const fadeDrag = useRef<{ id: string; edge: "in" | "out"; x: number; origin: number; seconds: number } | null>(null);
   const clips = useMemo(() => {
     const target = trim && p.clips.find((c) => c.id === trim.id);
-    if (!trim || !target) return p.clips;
-    return trimClip(p.clips, trim.id, trim.edge, trim.value, sources[target.source]?.duration ?? Infinity);
-  }, [p.clips, trim, sources]);
+    let list = p.clips;
+    if (trim && target) list = trimClip(list, trim.id, trim.edge, trim.value, sources[target.source]?.duration ?? Infinity);
+    return fade ? setFades(list, [fade.id], fade.edge, fade.seconds) : list;
+  }, [p.clips, trim, fade, sources]);
 
   const starts = useMemo(() => clipStarts(clips), [clips]);
   const total = timelineDuration(clips);
@@ -175,15 +180,39 @@ export function Timeline(p: Props) {
       ctx.fillStyle = selectedSet.has(clip.id) ? picked : normal;
       if (!data) {
         ctx.fillRect(from - view.left, mid, to - from, 1);
-        return;
+      } else {
+        const gain = 10 ** (clip.gainDb / 20);
+        for (let x = Math.floor(from); x < to; x++) {
+          const t = clip.start + (x - x0) / pps;
+          const [lo, hi] = peakRange(data, t, t + 1 / pps);
+          const top = mid - Math.min(hi * gain, 1) * amp;
+          const bottom = mid - Math.max(lo * gain, -1) * amp;
+          ctx.fillRect(x - view.left, top, 1, Math.max(1, bottom - top));
+        }
       }
-      const gain = 10 ** (clip.gainDb / 20);
-      for (let x = Math.floor(from); x < to; x++) {
-        const t = clip.start + (x - x0) / pps;
-        const [lo, hi] = peakRange(data, t, t + 1 / pps);
-        const top = mid - Math.min(hi * gain, 1) * amp;
-        const bottom = mid - Math.max(lo * gain, -1) * amp;
-        ctx.fillRect(x - view.left, top, 1, Math.max(1, bottom - top));
+      // the fades: what they take away is shaded, the curve is the gain
+      for (const [length, edge] of [[clip.fadeIn ?? 0, "in"], [clip.fadeOut ?? 0, "out"]] as const) {
+        const width = length * pps;
+        if (width < 2) continue;
+        const steps = Math.min(32, Math.ceil(width / 4));
+        ctx.beginPath();
+        for (let k = 0; k <= steps; k++) {
+          const along = k / steps; // 0 at the clip's edge, 1 where the fade ends
+          const gainHere = 0.5 - 0.5 * Math.cos(Math.PI * along);
+          const x = edge === "in" ? x0 + along * width : x1 - along * width;
+          const y = trackH * (1 - gainHere);
+          if (k === 0) ctx.moveTo(x - view.left, y);
+          else ctx.lineTo(x - view.left, y);
+        }
+        ctx.strokeStyle = "rgba(255, 180, 84, 0.95)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.lineTo((edge === "in" ? x0 + width : x1 - width) - view.left, 0);
+        ctx.lineTo((edge === "in" ? x0 : x1) - view.left, 0);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(10, 12, 16, 0.5)";
+        ctx.fill();
+        ctx.fillStyle = selectedSet.has(clip.id) ? picked : normal;
       }
     });
   }, [clips, starts, peaks, selectedSet, pps, view, trackH, sources, p.showOriginal]);
@@ -266,6 +295,31 @@ export function Timeline(p: Props) {
     trimDrag.current = null;
     setTrim(null);
     if (commit && drag && drag.value !== drag.origin) p.onTrim(drag.id, drag.edge, drag.value);
+  };
+  const beginFade = (e: PointerEvent<HTMLElement>, clip: Clip, edge: "in" | "out") => {
+    e.stopPropagation();
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const origin = (edge === "in" ? clip.fadeIn : clip.fadeOut) ?? 0;
+    fadeDrag.current = { id: clip.id, edge, x: e.clientX, origin, seconds: origin };
+  };
+  const moveFade = (e: PointerEvent<HTMLElement>) => {
+    const drag = fadeDrag.current;
+    if (!drag) return;
+    drag.seconds = Math.max(drag.origin + ((e.clientX - drag.x) / pps) * (drag.edge === "in" ? 1 : -1), 0);
+    setFade({ id: drag.id, edge: drag.edge, seconds: drag.seconds });
+  };
+  const endFade = (commit: boolean) => {
+    const drag = fadeDrag.current;
+    fadeDrag.current = null;
+    setFade(null);
+    if (commit && drag && drag.seconds !== drag.origin) p.onFade(drag.id, drag.edge, drag.seconds);
+  };
+  const onFadeKey = (e: KeyboardEvent, clip: Clip, edge: "in" | "out") => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const grows = (e.key === "ArrowRight") === (edge === "in");
+    p.onFade(clip.id, edge, ((edge === "in" ? clip.fadeIn : clip.fadeOut) ?? 0) + (grows ? 1 : -1) * (e.shiftKey ? 0.5 : 0.05));
   };
   const onTrimKey = (e: KeyboardEvent, clip: Clip, edge: TrimEdge) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -386,6 +440,26 @@ export function Timeline(p: Props) {
                   )}
                 </div>
               )}
+              {width > 60 &&
+                (["in", "out"] as const).map((edge) => {
+                  const seconds = (edge === "in" ? clip.fadeIn : clip.fadeOut) ?? 0;
+                  const at = Math.max(seconds * pps, 14); // a fade of 0 sits just inside the trim handle
+                  return (
+                    <button
+                      key={edge}
+                      type="button"
+                      className={`fade-handle ${edge}${isSelected ? " selected" : ""}`}
+                      style={{ left: starts[i]! * pps + (edge === "in" ? at : width - at) }}
+                      aria-label={`Fade ${edge} of ${source?.name ?? "clip"}: ${seconds.toFixed(2)} seconds. Drag, or use the left and right arrow keys.`}
+                      title={`Fade ${edge}: ${seconds.toFixed(2)} s`}
+                      onPointerDown={(e) => beginFade(e, clip, edge)}
+                      onPointerMove={moveFade}
+                      onPointerUp={() => endFade(true)}
+                      onPointerCancel={() => endFade(false)}
+                      onKeyDown={(e) => onFadeKey(e, clip, edge)}
+                    />
+                  );
+                })}
               {width > 24 &&
                 (["start", "end"] as const).map((edge) => (
                   <button

@@ -172,11 +172,17 @@ def _mixed_blocks(clip: Clip, sources: Mapping[str, Source], rate: int,
         dry.close()
 
 
+def _fade_curve(x: np.ndarray) -> np.ndarray:
+    """Gain along a fade, x from 0 (silent) to 1 (full): a smooth S-curve."""
+    return (0.5 - 0.5 * np.cos(np.pi * x)).astype("<f4")
+
+
 def _continues(first: Clip, second: Clip) -> bool:
     """True when ``second`` carries on exactly where ``first`` stops."""
     return (first.source == second.source and first.gain_db == second.gain_db
             and first.wet == second.wet and first.dry == second.dry
             and first.dry_offset == second.dry_offset
+            and first.fade_out == 0.0 and second.fade_in == 0.0  # a fade at the seam is not seamless
             and abs(first.end - second.start) < 1e-6)
 
 
@@ -197,6 +203,9 @@ def _clip_blocks(clip: Clip, source: Source, rate: int, channels: int, *,
     """
     n = _samples(clip, rate)
     fade = min(round(JOIN_FADE_SECONDS * rate), n // 2)
+    # the clip's own fades (a smooth curve); together they never run past its length
+    fade_in_n = min(round(clip.fade_in * rate), n)
+    fade_out_n = min(round(clip.fade_out * rate), n - fade_in_n)
     gain = 10 ** (clip.gain_db / 20)
     block = max(1, round(block_seconds * rate))
 
@@ -248,6 +257,10 @@ def _clip_blocks(clip: Clip, source: Source, rate: int, channels: int, *,
                 envelope *= np.minimum(index / fade, 1.0)
             if fade_out and fade:
                 envelope *= np.minimum((n - 1 - index) / fade, 1.0)
+            if fade_in_n:
+                envelope *= _fade_curve(np.minimum(index / fade_in_n, 1.0))
+            if fade_out_n:
+                envelope *= _fade_curve(np.minimum((n - 1 - index) / fade_out_n, 1.0))
             yield (data * envelope[:, None]).astype("<f4")
             position += count
     finally:

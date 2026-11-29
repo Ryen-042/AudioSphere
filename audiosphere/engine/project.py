@@ -31,6 +31,9 @@ class Clip:
     wet: float = 1.0
     dry: str | None = None
     dry_offset: float = 0.0  # seconds: where the clip's range sits in ``dry``
+    # Fades at the clip's own edges, in seconds of the clip's length (0 = none).
+    fade_in: float = 0.0
+    fade_out: float = 0.0
 
     @property
     def duration(self) -> float:
@@ -76,5 +79,10 @@ def parse_clips(raw: object, sources: Mapping[str, Source]) -> list[Clip]:
         if not GAIN_MIN_DB <= gain <= GAIN_MAX_DB:
             raise ValueError(f"{where} gain must be between {GAIN_MIN_DB:g} "
                              f"and {GAIN_MAX_DB:g} dB.")
-        clips.append(Clip(source_id, start, end, gain, wet))
+        fade_in = _number(item.get("fadeIn", 0.0), f"{where} fade in")
+        fade_out = _number(item.get("fadeOut", 0.0), f"{where} fade out")
+        for value, label in ((fade_in, "fade in"), (fade_out, "fade out")):
+            if not 0.0 <= value <= end - start + _END_TOLERANCE:
+                raise ValueError(f"{where} {label} must be between 0 and the clip's length.")
+        clips.append(Clip(source_id, start, end, gain, wet, fade_in=fade_in, fade_out=fade_out))
     return clips

@@ -5,7 +5,7 @@
  * the proposal is instant and can follow a slider while it is dragged. Nothing is
  * decided here: the plan is shown on the waveform and played before it is applied.
  */
-import { clipDuration, clipStarts, type NewId } from "./edit.ts";
+import { clipDuration, clipStarts, fitFades, type NewId } from "./edit.ts";
 import type { Clip } from "./types.ts";
 import { PEAK_RATE } from "./waveform.ts";
 
@@ -134,7 +134,18 @@ export function planTrim(
 export function applyPlan(clips: readonly Clip[], pieces: Readonly<Record<string, readonly Span[]>>, newId: NewId): Clip[] {
   return clips.flatMap((clip) => {
     const kept = pieces[clip.id];
-    return kept ? kept.map((span) => ({ ...clip, id: newId(), start: span.start, end: span.end })) : [clip];
+    if (!kept) return [clip];
+    // the clip's own fades stay at its first and last piece; the cuts between pieces are not fades
+    return kept.map((span, k) =>
+      fitFades({
+        ...clip,
+        id: newId(),
+        start: span.start,
+        end: span.end,
+        ...(k > 0 && clip.fadeIn ? { fadeIn: 0 } : {}),
+        ...(k < kept.length - 1 && clip.fadeOut ? { fadeOut: 0 } : {}),
+      }),
+    );
   });
 }
 

@@ -28,6 +28,9 @@ export interface Clip {
   gainDb: number;
   /** Share of an isolated voice in the mix, 0..1 (the rest is the original). */
   wet: number;
+  /** Fades at the clip's own edges, in seconds (absent or 0 = none). */
+  fadeIn?: number;
+  fadeOut?: number;
 }
 
 /** What the engine receives: a clip without the UI-only id. */

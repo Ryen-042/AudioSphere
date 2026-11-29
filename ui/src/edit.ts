@@ -13,6 +13,35 @@ export type NewId = () => string;
 
 export const clipDuration = (clip: Clip): number => clip.end - clip.start;
 
+/** A clip's fades, shortened (the fade out first) so that together they fit its length. */
+export function fitFades(clip: Clip): Clip {
+  const length = clipDuration(clip);
+  const fadeIn = Math.min(clip.fadeIn ?? 0, length);
+  const fadeOut = Math.min(clip.fadeOut ?? 0, Math.max(length - fadeIn, 0));
+  if (fadeIn === (clip.fadeIn ?? 0) && fadeOut === (clip.fadeOut ?? 0)) return clip;
+  return { ...clip, fadeIn, fadeOut };
+}
+
+/**
+ * Sets one fade of the given clips to `seconds` (kept between 0 and the clip's length). The other
+ * fade gives way if the two would no longer fit. The same list comes back if nothing changed.
+ */
+export function setFades(clips: readonly Clip[], ids: readonly string[], edge: "in" | "out", seconds: number): Clip[] {
+  const target = new Set(ids);
+  let changed = false;
+  const next = clips.map((clip) => {
+    if (!target.has(clip.id)) return clip;
+    const length = clipDuration(clip);
+    const value = Math.round(Math.min(Math.max(seconds, 0), length) * 1000) / 1000;
+    const other = Math.min((edge === "in" ? clip.fadeOut : clip.fadeIn) ?? 0, length - value);
+    const updated: Clip = edge === "in" ? { ...clip, fadeIn: value, fadeOut: other } : { ...clip, fadeOut: value, fadeIn: other };
+    if ((updated.fadeIn ?? 0) === (clip.fadeIn ?? 0) && (updated.fadeOut ?? 0) === (clip.fadeOut ?? 0)) return clip;
+    changed = true;
+    return updated;
+  });
+  return changed ? next : (clips as Clip[]);
+}
+
 /** Timeline start time of every clip. */
 export function clipStarts(clips: readonly Clip[]): number[] {
   const starts: number[] = [];
@@ -43,8 +72,9 @@ export function splitAt(
     const offset = t - starts[i]!;
     if (offset > MIN_PIECE && clipDuration(clip) - offset > MIN_PIECE) {
       const cut = clip.start + offset;
-      const left: Clip = { ...clip, end: cut };
-      const right: Clip = { ...clip, id: newId(), start: cut };
+      // the fade out stays with the right piece, the fade in with the left
+      const left: Clip = fitFades({ ...clip, end: cut, ...(clip.fadeOut ? { fadeOut: 0 } : {}) });
+      const right: Clip = fitFades({ ...clip, id: newId(), start: cut, ...(clip.fadeIn ? { fadeIn: 0 } : {}) });
       return {
         clips: [...clips.slice(0, i), left, right, ...clips.slice(i + 1)],
         leftIndex: i,
@@ -170,6 +200,8 @@ export function continues(first: Clip, second: Clip): boolean {
     first.source === second.source &&
     first.gainDb === second.gainDb &&
     first.wet === second.wet &&
+    !first.fadeOut && // a fade at the seam makes it a real join
+    !second.fadeIn &&
     Math.abs(first.end - second.start) < 1e-6
   );
 }
@@ -189,7 +221,8 @@ export function mergeRun(clips: readonly Clip[], run: readonly number[]): Clip[]
   for (let k = 1; k < run.length; k++) {
     if (!continues(clips[run[k - 1]!]!, clips[run[k]!]!)) return null;
   }
-  const merged: Clip = { ...first, end: last.end };
+  const fadeOut = last.fadeOut ?? 0;
+  const merged: Clip = fitFades({ ...first, end: last.end, ...(fadeOut || first.fadeOut ? { fadeOut } : {}) });
   return [...clips.slice(0, run[0]!), merged, ...clips.slice(run[run.length - 1]! + 1)];
 }
 
@@ -209,9 +242,11 @@ export function trimClip(
 ): Clip[] {
   return clips.map((clip) => {
     if (clip.id !== id) return clip;
-    return edge === "start"
-      ? { ...clip, start: Math.min(Math.max(value, 0), clip.end - MIN_PIECE) }
-      : { ...clip, end: Math.max(Math.min(value, sourceDuration), clip.start + MIN_PIECE) };
+    return fitFades(
+      edge === "start"
+        ? { ...clip, start: Math.min(Math.max(value, 0), clip.end - MIN_PIECE) }
+        : { ...clip, end: Math.max(Math.min(value, sourceDuration), clip.start + MIN_PIECE) },
+    );
   });
 }
 

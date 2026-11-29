@@ -46,7 +46,9 @@ interface Notice {
 }
 
 const toDto = (clips: Clip[]): ClipDto[] =>
-  clips.map(({ source, start, end, gainDb, wet }) => ({ source, start, end, gainDb, wet }));
+  clips.map(({ source, start, end, gainDb, wet, fadeIn, fadeOut }) => ({
+    source, start, end, gainDb, wet, ...(fadeIn ? { fadeIn } : {}), ...(fadeOut ? { fadeOut } : {}),
+  }));
 
 const clampPps = (value: number) => Math.min(MAX_PPS, Math.max(MIN_PPS, value));
 
@@ -794,6 +796,8 @@ export function App() {
     selectedClips.length > 0 && selectedClips.every((c) => c.gainDb === selectedClips[0]!.gainDb)
       ? selectedClips[0]!.gainDb
       : null;
+  const sharedFade = (pick: (c: Clip) => number) =>
+    selectedClips.length > 0 && selectedClips.every((c) => pick(c) === pick(selectedClips[0]!)) ? pick(selectedClips[0]!) : null;
   const voiceClips = selectedClips.filter((c) => state.sources[c.source]?.origin);
   const sharedMix =
     voiceClips.length > 0 && voiceClips.every((c) => c.wet === voiceClips[0]!.wet)
@@ -823,6 +827,10 @@ export function App() {
         canIsolate={hasTarget}
         canUndo={canUndoState(state)}
         canRedo={canRedoState(state)}
+        canFade={hasTarget}
+        fadeIn={sharedFade((c) => c.fadeIn ?? 0)}
+        fadeOut={sharedFade((c) => c.fadeOut ?? 0)}
+        onFade={(edge, seconds) => dispatch({ type: "fade", edge, seconds })}
         gainDb={sharedGain}
         canMix={voiceClips.length > 0}
         mixPercent={sharedMix}
@@ -930,6 +938,7 @@ export function App() {
           onSelect={(id, toggle) => dispatch({ type: "select", id, toggle })}
           onClearSelection={() => dispatch({ type: "clearSelection" })}
           onTrim={(id, edge, value) => dispatch({ type: "trim", id, edge, value })}
+          onFade={(id, edge, seconds) => dispatch({ type: "fadeClip", id, edge, seconds })}
           onMove={(id, toIndex) => dispatch({ type: "move", id, toIndex })}
           range={state.range}
           cuts={cuts}

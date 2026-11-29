@@ -326,3 +326,49 @@ def test_a_loud_sum_is_eased_not_clipped():
     assert np.abs(out).max() <= 1.0
     assert (np.diff(out[:, 0]) >= 0).all()  # still rising: nothing folds back
     assert out[-1, 0] > 0.99 and out[0, 0] < -0.99
+
+
+def test_a_clip_fades_in_and_out_along_a_smooth_curve(make_source, tmp_path):
+    src = make_source(np.full(RATE * 4, 0.5, dtype=np.float32))
+    out = render([Clip(src.id, 0.0, 3.0, fade_in=1.0, fade_out=0.5)], {src.id: src},
+                 str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    assert data[0] == pytest.approx(0.0, abs=TOL)                      # starts silent
+    assert data[RATE // 2] == pytest.approx(0.25, abs=0.002)           # halfway up: half the level
+    assert data[RATE] == pytest.approx(0.5, abs=TOL)                   # full after the fade
+    assert data[2 * RATE] == pytest.approx(0.5, abs=TOL)               # untouched in the middle
+    assert data[3 * RATE - 1 - RATE // 4] == pytest.approx(0.25, abs=0.002)
+    assert data[-1] == pytest.approx(0.0, abs=TOL)                     # ends silent
+    assert np.all(np.diff(data[:RATE]) >= -1e-6)                       # never dips on the way up
+
+
+def test_fades_that_overlap_are_shortened_not_an_error(make_source, tmp_path):
+    src = make_source(np.full(RATE, 0.5, dtype=np.float32))
+    out = render([Clip(src.id, 0.0, 1.0, fade_in=0.8, fade_out=0.8)], {src.id: src},
+                 str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    assert len(data) == RATE and np.abs(data).max() <= 0.5 + TOL and data[0] == pytest.approx(0.0, abs=TOL)
+
+
+def test_a_fade_at_a_seam_makes_it_a_real_join_and_seeking_into_a_fade_matches(make_source, tmp_path):
+    from audiosphere.engine.render import iter_blocks
+    src = make_source(np.full(RATE * 2, 0.5, dtype=np.float32))
+    clips = [Clip(src.id, 0.0, 1.0, fade_out=0.25), Clip(src.id, 1.0, 2.0, fade_in=0.25)]
+    out = render(clips, {src.id: src}, str(tmp_path / "o.wav"), "wav")
+    data, _ = read(out)
+    assert data[RATE - 1] == pytest.approx(0.0, abs=0.01) and data[RATE] == pytest.approx(0.0, abs=0.01)
+    start = RATE - RATE // 8  # in the middle of the fade out
+    seeked = np.concatenate(list(iter_blocks(clips, {src.id: src}, RATE, 1, start_frame=start)))[:, 0]
+    assert np.abs(seeked[:2000] - data[start:start + 2000]).max() < TOL
+
+
+def test_fade_values_are_checked(make_source):
+    from audiosphere.engine.project import parse_clips
+    src = make_source(np.zeros(RATE, dtype=np.float32))
+    sources = {src.id: src}
+    ok = parse_clips([{"source": src.id, "start": 0, "end": 1, "gainDb": 0, "fadeIn": 0.5, "fadeOut": 0.25}], sources)[0]
+    assert (ok.fade_in, ok.fade_out) == (0.5, 0.25)
+    assert parse_clips([{"source": src.id, "start": 0, "end": 1}], sources)[0].fade_in == 0.0  # old projects
+    for bad in ({"fadeIn": -1}, {"fadeOut": 2}, {"fadeIn": "x"}, {"fadeIn": float("nan")}):
+        with pytest.raises(ValueError):
+            parse_clips([{"source": src.id, "start": 0, "end": 1, **bad}], sources)
