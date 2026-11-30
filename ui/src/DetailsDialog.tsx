@@ -89,18 +89,16 @@ export function TakeFrom({ sources, onTake }: { sources: Source[]; onTake(source
   if (sources.length === 0) return null;
   const chosen = from || only; // a single library file is already picked
   return (
-    <div className="row">
-      <label className="check">
-        Import the details of{" "}
-        <select value={chosen} onChange={(e) => setFrom(e.target.value)} aria-label="A library file to import the details from">
-          <option value="">a library file…</option>
-          {sources.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-      </label>
+    <div className="take-from">
+      <span id="take-from-label">Import the details of</span>
+      <select value={chosen} onChange={(e) => setFrom(e.target.value)} aria-labelledby="take-from-label">
+        <option value="">a library file…</option>
+        {sources.map((s) => (
+          <option key={s.id} value={s.id}>
+            {s.name}
+          </option>
+        ))}
+      </select>
       <button type="button" className="btn small" disabled={chosen === ""} onClick={() => onTake(chosen)}>
         Import
       </button>

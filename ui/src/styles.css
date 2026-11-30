@@ -362,6 +362,9 @@ input[type="number"]:disabled, select:disabled { opacity: 0.5; }
 /* Your own models */
 .method.model { grid-template-columns: 1fr; cursor: default; }
 .models-folder { margin: 8px 0; overflow-wrap: anywhere; }
+.take-from { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
+.take-from span { white-space: nowrap; }
+.take-from select { flex: 1; min-width: 0; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 .test-with { display: flex; align-items: center; gap: 10px; margin: 12px 0 0; }
 .test-with select { flex: 1; min-width: 0; }
