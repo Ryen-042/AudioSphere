@@ -14,6 +14,8 @@ interface Props {
   cover: string | null;
   onChooseCover(): void;
   onRemoveCover(): void;
+  /** Controls between the explanation and the form. */
+  top?: ReactNode;
   /** More controls under the form. */
   extra?: ReactNode;
   /** The buttons at the bottom; they get the fields as typed so far. */
@@ -22,7 +24,7 @@ interface Props {
 }
 
 /** The title, artist, cover and so on: one form for the project's details and for a single file's. */
-export function DetailsDialog({ heading, intro, fields, cover, onChooseCover, onRemoveCover, extra, actions, onClose }: Props) {
+export function DetailsDialog({ heading, intro, fields, cover, onChooseCover, onRemoveCover, top, extra, actions, onClose }: Props) {
   const [draft, setDraft] = useState(fields);
   const first = useRef<HTMLInputElement>(null);
   // the engine changing them (another file's details taken over) replaces what is being typed
@@ -43,6 +45,7 @@ export function DetailsDialog({ heading, intro, fields, cover, onChooseCover, on
       <div className="dialog wide" role="dialog" aria-modal="true" aria-labelledby="details-title">
         <h2 id="details-title">{heading}</h2>
         <p className="muted">{intro}</p>
+        {top}
 
         <div className="details-layout">
           <div className="cover">
@@ -82,12 +85,14 @@ export function DetailsDialog({ heading, intro, fields, cover, onChooseCover, on
 /** Take the details of a library file as the project's. */
 export function TakeFrom({ sources, onTake }: { sources: Source[]; onTake(sourceId: string): void }) {
   const [from, setFrom] = useState("");
+  const only = sources.length === 1 ? sources[0]!.id : "";
   if (sources.length === 0) return null;
+  const chosen = from || only; // a single library file is already picked
   return (
     <div className="row">
       <label className="check">
-        Take the details of{" "}
-        <select value={from} onChange={(e) => setFrom(e.target.value)} aria-label="A library file to take the details from">
+        Import the details of{" "}
+        <select value={chosen} onChange={(e) => setFrom(e.target.value)} aria-label="A library file to import the details from">
           <option value="">a library file…</option>
           {sources.map((s) => (
             <option key={s.id} value={s.id}>
@@ -96,8 +101,8 @@ export function TakeFrom({ sources, onTake }: { sources: Source[]; onTake(source
           ))}
         </select>
       </label>
-      <button type="button" className="btn small" disabled={from === ""} onClick={() => onTake(from)}>
-        Take them
+      <button type="button" className="btn small" disabled={chosen === ""} onClick={() => onTake(chosen)}>
+        Import
       </button>
     </div>
   );

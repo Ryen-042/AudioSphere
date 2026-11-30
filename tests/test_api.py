@@ -1154,3 +1154,33 @@ def test_markers_are_checked_sorted_and_saved_in_projects(api, imported, tmp_pat
     chapters = api._chapters({"chapters": True}, [Clip(imported["id"], 0.0, 2.0)], 2.0, None)
     assert chapters == [(0.6175, "A")]  # B is past the end of the timeline
     assert api._chapters({}, [Clip(imported["id"], 0.0, 2.0)], 1.0, None) == []
+
+
+def test_the_project_follows_the_most_complete_file_until_the_person_edits(api, make_source, tmp_path):
+    from audiosphere.engine import tags
+    from audiosphere.engine.project import Clip
+    from audiosphere.engine.render import render
+    src = make_source(ramp(1.0))
+    bare = str(tmp_path / "bare.mp3")
+    render([Clip(src.id, 0.0, 1.0)], {src.id: src}, bare, "mp3", tags={"title": "Only a title"})
+    api._import_paths([bare])
+    assert api.get_metadata()["from"] == "bare.mp3" and api.get_metadata()["cover"] is None
+    rich = tagged_file(make_source, tmp_path, "rich.mp3", comment="Notes")
+    api._import_paths([rich])  # more details, and a cover: the project now follows it
+    meta = api.get_metadata()
+    assert meta["from"] == "rich.mp3" and meta["fields"]["comment"] == "Notes" and meta["cover"]
+    api._import_paths([bare])  # fewer details: nothing changes
+    assert api.get_metadata()["from"] == "rich.mp3"
+    api.set_metadata({**meta["fields"], "title": "Mine"})  # the person's own edit is never replaced
+    richer = tagged_file(make_source, tmp_path, "richer.mp3", comment="More", genre="Speech", year="2020")
+    api._import_paths([richer])
+    assert api.get_metadata()["fields"]["title"] == "Mine" and api.get_metadata()["from"] == "rich.mp3"
+
+
+def test_a_project_saved_without_details_takes_those_of_its_files_when_opened(api, make_source, tmp_path):
+    source = api._import_paths([tagged_file(make_source, tmp_path, "rich.mp3", comment="Notes")])["sources"][0]
+    document = api._document([full_clip(source)], api._sources_snapshot())
+    document["metadata"] = {"fields": {}, "cover": None, "from": None}  # as saved before details existed
+    api._open_document(document, {})
+    meta = api.get_metadata()
+    assert meta["fields"]["comment"] == "Notes" and meta["cover"] and meta["from"] == "rich.mp3"

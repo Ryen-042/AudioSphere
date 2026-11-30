@@ -66,6 +66,11 @@ def has_details(fields: Mapping[str, str], cover: bytes | None) -> bool:
     return cover is not None or any(fields.get(name) for name in FIELDS)
 
 
+def richness(fields: Mapping[str, str], cover: bytes | None) -> int:
+    """How much details say: the fields filled in, and a cover counts for two."""
+    return sum(1 for name in FIELDS if fields.get(name)) + (2 if cover is not None else 0)
+
+
 def _run(command: list[str], data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(command, input=data, capture_output=True, creationflags=NO_WINDOW)
 

@@ -1314,7 +1314,7 @@ export function App() {
           cover={metadata.cover}
           onChooseCover={() => changeDetails((a) => a.choose_cover())}
           onRemoveCover={() => changeDetails((a) => a.remove_cover())}
-          extra={<TakeFrom sources={sourceList} onTake={(id) => changeDetails((a) => a.metadata_from(id))} />}
+          top={<TakeFrom sources={sourceList} onTake={(id) => changeDetails((a) => a.metadata_from(id))} />}
           onClose={closeDetails}
           actions={(draft) => (
             <>

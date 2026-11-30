@@ -113,6 +113,7 @@ class Api:
         self._meta_fields = tags.empty_fields()
         self._meta_cover: bytes | None = None
         self._meta_from: str | None = None  # the file they were taken from
+        self._meta_auto = False  # they were taken from a file by the app, not set by the person
         self._markers: list[dict[str, Any]] = []  # named points on the timeline (chapters)
         self._tag_lines: dict[str, str] = {}  # source id -> "Title \u2014 Artist" of an imported file
 
@@ -339,7 +340,7 @@ class Api:
     def set_metadata(self, fields: Any) -> dict[str, Any]:
         clean = tags.clean_fields(fields)
         with self._lock:
-            self._meta_fields = clean
+            self._meta_fields, self._meta_auto = clean, False
         return self.get_metadata()
 
     def choose_cover(self) -> dict[str, Any]:
@@ -355,7 +356,7 @@ class Api:
                 raise ValueError(f"Could not read the picture: {error}") from error
             cover = tags.normalize_cover(data)
             with self._lock:
-                self._meta_cover = cover
+                self._meta_cover, self._meta_auto = cover, False
         return self.get_metadata()
 
     def file_details(self, source_id: str) -> dict[str, Any]:
@@ -434,6 +435,7 @@ class Api:
         picture = tags.read_cover(source.path) if choice is tags.KEEP else choice
         with self._lock:
             self._meta_fields, self._meta_cover, self._meta_from = clean, picture, self._names.get(source_id)
+            self._meta_auto = False
         return self.get_metadata()
 
     @staticmethod
@@ -465,7 +467,7 @@ class Api:
 
     def remove_cover(self) -> dict[str, Any]:
         with self._lock:
-            self._meta_cover = None
+            self._meta_cover, self._meta_auto = None, False
         return self.get_metadata()
 
     def metadata_from(self, source_id: str) -> dict[str, Any]:
@@ -477,6 +479,7 @@ class Api:
         with self._lock:
             self._meta_fields, self._meta_cover = fields, cover
             self._meta_from = self._names.get(source_id)
+            self._meta_auto = False
         return self.get_metadata()
 
     def _tags_for(self, source_id: str) -> tuple[dict[str, str], bytes | None]:
@@ -497,18 +500,20 @@ class Api:
         return tags.empty_fields(), None
 
     def _adopt_details(self, source: Source) -> None:
-        """A project with no details of its own takes those of the first file imported."""
-        with self._lock:
-            if tags.has_details(self._meta_fields, self._meta_cover):
-                return
+        """A project with no details takes those of the first file imported that has any. Details
+        the app took itself (not ones the person set or a saved project brought) are replaced by
+        a later file's when that file has more of them (more fields, or a cover), so a file with
+        a cover and a comment is not passed over for one with only a title."""
         if self._info(source)["generated"]:
             return
         fields, cover = tags.read_tags(source.path), tags.read_cover(source.path)
-        if tags.has_details(fields, cover):
-            with self._lock:
-                if not tags.has_details(self._meta_fields, self._meta_cover):
-                    self._meta_fields, self._meta_cover = fields, cover
-                    self._meta_from = self._names.get(source.id)
+        if not tags.has_details(fields, cover):
+            return
+        with self._lock:
+            empty = not tags.has_details(self._meta_fields, self._meta_cover)
+            if empty or (self._meta_auto and tags.richness(fields, cover) > tags.richness(self._meta_fields, self._meta_cover)):
+                self._meta_fields, self._meta_cover = fields, cover
+                self._meta_from, self._meta_auto = self._names.get(source.id), True
 
     @staticmethod
     def _parse_details(raw: Any) -> tuple[dict[str, str], bytes | None, str | None]:
@@ -1056,6 +1061,7 @@ class Api:
             self._origin, self._offset, self._parent = {}, {}, {}
             self._next_id = 1
             self._meta_fields, self._meta_cover, self._meta_from = tags.empty_fields(), None, None
+            self._meta_auto = False
             self._markers = []
             self._tag_lines = {}
         self._session, self._dirty = None, False
@@ -1255,12 +1261,15 @@ class Api:
             self._origin = origins
             self._parent = parents
             self._meta_fields, self._meta_cover, self._meta_from = details
+            self._meta_auto = False
             self._markers = markers
             self._tag_lines = {}
             self._offset = {v: o for v, o in offsets.items() if v in origins}
             self._next_id = highest + 1
         with ThreadPoolExecutor(max_workers=4) as pool:  # one ffprobe per file: not one after the other
             list(pool.map(self._remember_details, [source for source, _ in staged.values()]))
+        for source, _ in staged.values():  # a project saved without details takes those of its files
+            self._adopt_details(source)
         loaded_project = {
             "sources": [self._info(s) for s, _ in staged.values()],
             "clips": clips,
